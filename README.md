@@ -1,4 +1,4 @@
-# webhost 0.3
+# webhost 1.2.3
 
 Universal single-file Go website hosting server (stdlib only, no module deps).
 
@@ -11,7 +11,7 @@ go build -o webhost main.go
 chmod +x main.go && ./main.go version
 ```
 
-Requires Go 1.22+ (verified on Go 1.24). CGO is not needed — the binary is static.
+Building from source requires Go 1.26+ (the file has `//go:build go1.26`; verified on Go 1.27). A prebuilt binary does not need Go. CGO is not needed — the binary is static.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ cp -a /path/to/site/. ~/webhost-data/sites/default/current/
 Without arguments, `./webhost` does init-if-needed then run.
 
 Admin token is generated on `init` and written to `config.json` (`admin.token`).  
-Use: `Authorization: Bearer <token>` against `http://127.0.0.1:9080/`.
+The web dashboard at `http://127.0.0.1:9080/` opens in a normal browser and asks for the token; the token is kept in the browser tab only and sent as `Authorization: Bearer <token>`. API calls and `/metrics` need the same header; the token is never accepted in a URL or a cookie.
 
 ## HTTPS for a real domain
 
@@ -82,12 +82,25 @@ Also supports OpenRC / rc.d / launchd / schtasks where available.
 ./webhost service -uninstall
 ```
 
+Backups (`webhost backup create`, `POST /api/v1/backups`) contain `config.json`, certificates, keys and the embedded database. Site files are included only when `backup.include_sites: true`.
+
 `mail send` needs `mail.enabled: true` and `mail.from`; the same is available as `POST /api/v1/mail/send` (Admin API, JSON: `to`, `subject`, `text` and/or `html`, optional `from`, `headers`).
+
+## Changes in 1.2.3
+
+- Building from source needs Go 1.26+.
+- The system (error) log now uses `log/slog` format: `time=... level=INFO msg="..."`. `log.system_format: "json"` switches it to JSON. The access log is unchanged.
+- Admin API: every action that changes state is `POST` only, each on its own route (`deploy`, `rollback`, `enable`, `disable`, `maintenance/on`, `maintenance/off`, backup restore, cron run, process restart). A wrong method gets `405` with `Allow`. `/healthz` no longer shows the version.
+- `listen.trusted_proxies` is empty in a new config (loopback is no longer trusted by default). If a reverse proxy runs on the same machine, add `127.0.0.0/8` and `::1/128` explicitly.
+- Security: `auth.enabled: true` with an empty `auth.users` is rejected at config load (and such a site answers `401`); an invalid entry in `acl.allow` / `acl.deny` is rejected at config load; a site's own `security` block now inherits the fields it does not set from `defaults.security` (so `block_dotfiles` stays on); responses on password-protected paths are sent with `Cache-Control: private, no-store` and `Vary: Authorization`; on Windows, path variants such as `/%5Cadmin/` can no longer bypass a password on a folder.
+- Backups and restore: the backup contents are reported (site files only with `include_sites: true`); `restore` never writes through a symlink inside `certs/` and does not restore group/world-writable directories.
+- FastCGI: a request body over the limit gets `413` instead of `502`.
+- `init -domain` still sets `acme.agree_tos: true` so that HTTPS works out of the box, and now prints a notice with a link to the Let's Encrypt Subscriber Agreement.
 
 ## Notes
 
 - **IP trust model:** Forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port`) are honored only when the TCP peer is in `listen.trusted_proxies`. Otherwise they are ignored and stripped so they cannot spoof ACL/rate-limit or be smuggled upstream. Trusted peers: headers are walked right-to-left (skip trusted hops, chain cap, never leftmost blindly); several `X-Forwarded-For` lines are read as one chain. Rate-limit and ACL use the resolved IP from request context only.
-- Default `trusted_proxies` is loopback only. Behind a real reverse proxy set LAN/CIDR **and** `listen.allow_wide_trusted_proxies: true` (fail-closed without the opt-in).
+- Default `trusted_proxies` in a new config is empty. Behind a reverse proxy on the same machine add `127.0.0.0/8` and `::1/128`; for a proxy on another host set its LAN/CIDR **and** `listen.allow_wide_trusted_proxies: true` (fail-closed without the opt-in).
 - Admin must bind to a specific address (default `127.0.0.1:9080`), not `0.0.0.0`.
 - Default max body size: 64 MiB (raise in `limits.max_body_bytes_mb` if needed).
 - `/metrics` and Admin API require Bearer token; `/healthz` is open on the admin listener.

@@ -26,6 +26,7 @@ import (
 	"net/http/fcgi"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func TestRealIPUsesAllForwardedForLines(t *testing.T) {
 		t.Fatalf("real IP = %v, want 203.0.113.7", got)
 	}
 
-	ctx := context.WithValue(r.Context(), ctxRealIP, net.ParseIP("203.0.113.7"))
+	ctx := context.WithValue(r.Context(), ctxRealIP, netip.MustParseAddr("203.0.113.7"))
 	orig := r.WithContext(ctx)
 	out := orig.Clone(ctx)
 	setForwardedHeaders(out, orig)
@@ -280,8 +281,8 @@ func TestProxyInflightDecrementedOnAbort(t *testing.T) {
 		defer func() { _ = recover() }()
 		proxyThrough(up, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 	}()
-	if up.inflight != 0 {
-		t.Fatalf("inflight = %d after an aborted request, want 0", up.inflight)
+	if up.inflight.Load() != 0 {
+		t.Fatalf("inflight = %d after an aborted request, want 0", up.inflight.Load())
 	}
 }
 
@@ -579,7 +580,7 @@ func TestHTTPSRedirectRules(t *testing.T) {
 // 14b. The same rules through the HTTP listener's handler.
 func TestHTTPSRedirectViaEntryHandler(t *testing.T) {
 	root := t.TempDir()
-	s, _ := newTestServer(t, `"sites":[
+	s, _ := newTestServer(t, `"listen":{"trusted_proxies":["127.0.0.0/8","::1/128"]},"sites":[
 		{"name":"plain","type":"static","root":`+jsonPath(root)+`,"domains":["plain.test"]},
 		{"name":"secure","type":"static","root":`+jsonPath(root)+`,"domains":["secure.test"],"tls":{"enabled":true},"default":true}]`)
 	h := s.httpEntryHandler()
@@ -693,7 +694,7 @@ func TestProxyKeepsTrustedForwardedProto(t *testing.T) {
 		mu.Unlock()
 	}))
 	defer up.Close()
-	s, _ := newTestServer(t, `"sites":[{"name":"app","type":"proxy","domains":["app.test"],"upstreams":["`+up.URL+`"]}]`)
+	s, _ := newTestServer(t, `"listen":{"trusted_proxies":["127.0.0.0/8","::1/128"]},"sites":[{"name":"app","type":"proxy","domains":["app.test"],"upstreams":["`+up.URL+`"]}]`)
 	send := func(remote string) http.Header {
 		r := httptest.NewRequest(http.MethodGet, "http://app.test/", nil)
 		r.RemoteAddr = remote
@@ -751,7 +752,7 @@ func TestFastCGISeesClientBehindTrustedProxy(t *testing.T) {
 	php, addr := startFakePHP(t)
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"index.php": "<?php"})
-	s, _ := newTestServer(t, `"sites":[{"name":"php","type":"fastcgi","root":`+jsonPath(root)+`,"domains":["php.test"],
+	s, _ := newTestServer(t, `"listen":{"trusted_proxies":["127.0.0.0/8","::1/128"]},"sites":[{"name":"php","type":"fastcgi","root":`+jsonPath(root)+`,"domains":["php.test"],
 		"fastcgi":{"address":"`+addr+`","timeout_sec":5}}]`)
 
 	r := httptest.NewRequest(http.MethodGet, "http://php.test/index.php", nil)
@@ -788,7 +789,7 @@ func TestFastCGISeesClientBehindTrustedProxy(t *testing.T) {
 func TestHSTSBehindTrustedProxy(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{"index.html": "hi"})
-	s, _ := newTestServer(t, `"sites":[{"name":"s","type":"static","root":`+jsonPath(root)+`,"domains":["s.test"]}]`)
+	s, _ := newTestServer(t, `"listen":{"trusted_proxies":["127.0.0.0/8","::1/128"]},"sites":[{"name":"s","type":"static","root":`+jsonPath(root)+`,"domains":["s.test"]}]`)
 	for remote, want := range map[string]bool{"127.0.0.1:4000": true, "203.0.113.9:4000": false} {
 		r := httptest.NewRequest(http.MethodGet, "http://s.test/", nil)
 		r.RemoteAddr = remote
@@ -1079,19 +1080,19 @@ func TestMXDeliveryOpportunisticTLS(t *testing.T) {
 	}
 
 	addr, msgs := fakeSMTP(t, cert, false)
-	if err := m.sendMX(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("Subject: x\r\n\r\nbody\r\n")); err != nil {
+	if err := m.sendMX(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("Subject: x\r\n\r\nbody\r\n"), false); err != nil {
 		t.Fatalf("MX with a self-signed certificate: %v", err)
 	}
 	if got := recv(msgs); !strings.HasPrefix(got, "tls:") {
 		t.Errorf("message not delivered over TLS: %q", got)
 	}
 	// A relay (with a password) still requires a valid certificate.
-	if err := m.sendVia(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("x\r\n"), "", "", false, false); err == nil {
+	if err := m.sendVia(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("x\r\n"), "", "", smtpMode{}); err == nil {
 		t.Error("relay accepted a certificate that does not verify")
 	}
 
 	addr, msgs = fakeSMTP(t, cert, true)
-	if err := m.sendMX(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("Subject: x\r\n\r\nbody\r\n")); err != nil {
+	if err := m.sendMX(context.Background(), addr, "a@site.test", []string{"b@example.test"}, []byte("Subject: x\r\n\r\nbody\r\n"), false); err != nil {
 		t.Fatalf("MX with broken TLS: %v", err)
 	}
 	if got := recv(msgs); !strings.HasPrefix(got, "plain:") {

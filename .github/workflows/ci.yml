@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.22 is the oldest supported version (README); stable is the newest.
-        go: ['1.22.x', 'stable']
+        # 1.26 is the oldest supported version (README, //go:build go1.26); stable is the newest.
+        go: ['1.26.x', 'stable']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -24,9 +24,9 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: false
       - name: Vet
-        run: go vet main.go main_test.go
+        run: go vet main.go main_test.go fixes_test.go
       - name: Test
-        run: go test -race -count=1 main.go main_test.go
+        run: go test -race -count=1 main.go main_test.go fixes_test.go
 
   build:
     runs-on: ubuntu-latest

@@ -1,5 +1,7 @@
 //usr/bin/env go run "$0" "$@"; exit $?
 
+//go:build go1.26
+
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 supersfera
 
@@ -41,7 +43,7 @@
 //	TLS: local CA + self-signed over SNI, built-in ACME v2 (Let's Encrypt, http-01)
 //	Cron scheduler, process supervisor (PHP-FPM etc.), outgoing mail with DKIM, backups
 //	Static files: ETag, Range, Last-Modified, precompressed .br/.gz, Cache-Control, SPA fallback
-//	On-the-fly gzip/deflate compression
+//	On-the-fly gzip compression
 //	Reverse proxy: upstream pool, round-robin/least-conn/ip-hash, health checks, retry, WebSocket
 //	FastCGI client for PHP-FPM (WordPress, etc.)
 //	Security headers, CORS, IP allow/deny (CIDR), basic auth (PBKDF2-SHA256)
@@ -56,12 +58,15 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -81,21 +86,26 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
+	"maps"
 	"math/big"
 	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/smtp"
 	"net/textproto"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,7 +122,7 @@ import (
 
 const (
 	appName = "webhost"
-	version = "0.3"
+	version = "1.2.3"
 )
 
 // ============================================================================
@@ -173,7 +183,11 @@ type MailConfig struct {
 	Relay    string `json:"relay,omitempty"`
 	User     string `json:"user,omitempty"`
 	Password string `json:"password,omitempty"`
-	// StartTLS: auto (if possible) | always | never.
+	// StartTLS: auto | always | never | implicit. For a relay, "auto" means
+	// "always" (a stripped STARTTLS must not downgrade the session and the
+	// password), and port 465 or "implicit" use TLS from the first byte
+	// (RFC 8314). For direct MX delivery "auto" is opportunistic TLS, unless
+	// the recipient domain publishes an enforcing MTA-STS policy (RFC 8461).
 	StartTLS string `json:"starttls,omitempty"`
 	// InsecureSkipVerify accepts a self-signed relay certificate.
 	InsecureSkipVerify bool `json:"insecure_skip_verify,omitempty"`
@@ -184,6 +198,11 @@ type MailConfig struct {
 	DKIMDomain   string `json:"dkim_domain,omitempty"`
 	DKIMSelector string `json:"dkim_selector,omitempty"`
 	DKIMKeyFile  string `json:"dkim_key_file,omitempty"`
+	// DKIM with Ed25519 (RFC 8463), sent alongside the RSA signature (or
+	// alone). Key: PKCS#8 PEM ("openssl genpkey -algorithm ed25519"); DNS:
+	// "v=DKIM1; k=ed25519; p=<base64 of the 32-byte public key>".
+	DKIMEd25519Selector string `json:"dkim_ed25519_selector,omitempty"`
+	DKIMEd25519KeyFile  string `json:"dkim_ed25519_key_file,omitempty"`
 	// MaxRetries: delivery attempts; RetrySec: the base pause between them.
 	// TimeoutSec limits one SMTP session.
 	MaxRetries int `json:"max_retries,omitempty"`
@@ -191,7 +210,8 @@ type MailConfig struct {
 	TimeoutSec int `json:"timeout_sec,omitempty"`
 }
 
-// BackupConfig: scheduled full backups.
+// BackupConfig: scheduled backups of the configuration, certificates, keys
+// and the embedded database; site files only with include_sites: true.
 type BackupConfig struct {
 	Enabled bool   `json:"enabled"`
 	Dir     string `json:"dir,omitempty"`  // where to store; empty: <data dir>/backups
@@ -265,6 +285,9 @@ type LogConfig struct {
 	MaxSizeMB  int    `json:"max_size_mb"` // rotate after this size
 	MaxBackups int    `json:"max_backups"`
 	Level      string `json:"level"` // debug|info|warn|error
+	// SystemFormat is the format of the system (error) log: "text"
+	// (log/slog key=value, the default) or "json".
+	SystemFormat string `json:"system_format,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -275,15 +298,55 @@ type LimitsConfig struct {
 	MaxHeaderBytes       int   `json:"max_header_bytes"`
 	MaxBodyBytesMB       int64 `json:"max_body_bytes_mb"`
 	MaxConnections       int   `json:"max_connections"`
-	ShutdownTimeoutSec   int   `json:"shutdown_timeout_sec"`
+	// MaxConnectionsPerIP caps simultaneous connections from one client:
+	// an IPv4 address or an IPv6 prefix of conn_ipv6_prefix bits. Trusted
+	// proxies are exempt. When a client is at the limit, its longest-idle
+	// keep-alive connection is closed to admit the new one; only busy
+	// connections make it refuse. 0 = default (64), -1 = no limit.
+	MaxConnectionsPerIP int `json:"max_connections_per_ip,omitempty"`
+	// ConnIPv6Prefix is how much of an IPv6 address is one client (a home
+	// or office gets a whole /64 and its devices pick addresses in it
+	// freely). 0 = default (64); 32 to 128.
+	ConnIPv6Prefix int `json:"conn_ipv6_prefix,omitempty"`
+	// MaxConnectionsPerIPv6Net caps all connections from one wider IPv6
+	// network of conn_ipv6_net_prefix bits (default /48, a typical
+	// assignment to one customer): its holder has 65536 /64s and could
+	// otherwise reach the global max_connections alone. 0 = default
+	// (4 × max_connections_per_ip), -1 = no limit.
+	MaxConnectionsPerIPv6Net int `json:"max_connections_per_ipv6_net,omitempty"`
+	// ConnIPv6NetPrefix: 0 = default (48); 16 up to conn_ipv6_prefix-1.
+	ConnIPv6NetPrefix int `json:"conn_ipv6_net_prefix,omitempty"`
+	// ConnectionLimitOverrides set another per-client limit for listed
+	// networks, e.g. an office or carrier NAT address shared by many
+	// people. The most specific match wins.
+	ConnectionLimitOverrides []ConnLimitOverride `json:"connection_limit_overrides,omitempty"`
+	// WriteIdleTimeoutSec closes a connection when a single write makes no
+	// progress for this long (a client that stops reading). Unlike
+	// write_timeout_sec it does not cut off long downloads, SSE or
+	// WebSocket. 0 = default (60), -1 = off.
+	WriteIdleTimeoutSec int `json:"write_idle_timeout_sec,omitempty"`
+	ShutdownTimeoutSec  int `json:"shutdown_timeout_sec"`
+}
+
+// ConnLimitOverride is one entry of limits.connection_limit_overrides.
+type ConnLimitOverride struct {
+	CIDR string `json:"cidr"` // a network or a single address
+	// Max replaces max_connections_per_ip for every client address (IPv6:
+	// client prefix) inside CIDR; -1 = no per-client limit there.
+	Max int `json:"max"`
 }
 
 type ACMEConfig struct {
-	Enabled         bool   `json:"enabled"`
-	DirectoryURL    string `json:"directory_url"`
-	Email           string `json:"email"`
-	AgreeTOS        bool   `json:"agree_tos"`
-	RenewBeforeDays int    `json:"renew_before_days"`
+	Enabled      bool   `json:"enabled"`
+	DirectoryURL string `json:"directory_url"`
+	Email        string `json:"email"`
+	AgreeTOS     bool   `json:"agree_tos"`
+	// RenewBeforeDays is used only when the CA offers no renewal information
+	// (ARI, RFC 9773); it is capped at a third of the certificate lifetime.
+	RenewBeforeDays int `json:"renew_before_days"`
+	// Profile is the ACME certificate profile to request, e.g. "classic",
+	// "tlsserver" or "shortlived" at Let's Encrypt. Empty = the CA default.
+	Profile string `json:"profile,omitempty"`
 }
 
 // SiteDefaults are values inherited by all sites.
@@ -311,18 +374,18 @@ type SiteConfig struct {
 
 	Upstreams   []string     `json:"upstreams,omitempty"` // http://127.0.0.1:3000
 	Balance     string       `json:"balance,omitempty"`   // roundrobin | leastconn | iphash
-	HealthCheck HealthConfig `json:"health_check,omitempty"`
-	ProxyConfig ProxyConfig  `json:"proxy,omitempty"`
+	HealthCheck HealthConfig `json:"health_check"`
+	ProxyConfig ProxyConfig  `json:"proxy"`
 
-	FastCGI FastCGIConfig `json:"fastcgi,omitempty"`
+	FastCGI FastCGIConfig `json:"fastcgi"`
 
 	RedirectTo   string `json:"redirect_to,omitempty"`
 	RedirectCode int    `json:"redirect_code,omitempty"`
 
 	TLS       TLSConfig         `json:"tls"`
-	Auth      AuthConfig        `json:"auth,omitempty"`
-	ACL       ACLConfig         `json:"acl,omitempty"`
-	CORS      CORSConfig        `json:"cors,omitempty"`
+	Auth      AuthConfig        `json:"auth"`
+	ACL       ACLConfig         `json:"acl"`
+	CORS      CORSConfig        `json:"cors"`
 	Headers   map[string]string `json:"headers,omitempty"`
 	Security  *SecurityConfig   `json:"security,omitempty"`
 	Compress  *CompressConfig   `json:"compress,omitempty"`
@@ -330,7 +393,7 @@ type SiteConfig struct {
 	RateLimit *RateLimitConfig  `json:"rate_limit,omitempty"`
 
 	Maintenance bool         `json:"maintenance,omitempty"`
-	Deploy      DeployConfig `json:"deploy,omitempty"`
+	Deploy      DeployConfig `json:"deploy"`
 }
 
 type TLSConfig struct {
@@ -338,7 +401,7 @@ type TLSConfig struct {
 	ACME       bool   `json:"acme"`
 	CertFile   string `json:"cert_file,omitempty"`
 	KeyFile    string `json:"key_file,omitempty"`
-	MinVersion string `json:"min_version,omitempty"` // "1.2" | "1.3"
+	MinVersion string `json:"min_version,omitempty"` // "1.2" | "1.3" (1.0 and 1.1 are treated as 1.2)
 }
 
 type AuthConfig struct {
@@ -452,10 +515,13 @@ func defaultConfig(dataDir string) *Config {
 	return &Config{
 		DataDir: dataDir,
 		Listen: ListenConfig{
-			HTTP:           httpAddr,
-			HTTPS:          httpsAddr,
-			RedirectHTTPS:  true,
-			TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
+			HTTP:          httpAddr,
+			HTTPS:         httpsAddr,
+			RedirectHTTPS: true,
+			// Empty by default: with loopback trusted, any local process (or
+			// an SSRF in an app on this host) could spoof X-Forwarded-For.
+			// Add "127.0.0.0/8" and "::1/128" when a proxy really sits in front.
+			TrustedProxies: []string{},
 		},
 		Admin: AdminConfig{Enabled: true, Listen: adminAddr, Token: randomToken(32)},
 		Log: LogConfig{
@@ -465,6 +531,8 @@ func defaultConfig(dataDir string) *Config {
 		Limits: LimitsConfig{
 			ReadHeaderTimeoutSec: 10, ReadTimeoutSec: 120, WriteTimeoutSec: 0, IdleTimeoutSec: 120,
 			MaxHeaderBytes: 1 << 20, MaxBodyBytesMB: 64, MaxConnections: 8192, ShutdownTimeoutSec: 25,
+			MaxConnectionsPerIP: 64, ConnIPv6Prefix: 64, ConnIPv6NetPrefix: 48,
+			WriteIdleTimeoutSec: 60,
 		},
 		ACME: ACMEConfig{
 			Enabled: false, DirectoryURL: acmeLetsEncryptProd, Email: "", AgreeTOS: false, RenewBeforeDays: 30,
@@ -526,10 +594,48 @@ func parseConfig(b []byte, path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	cfg.path = path
+	if err := inheritSiteSecurity(b, cfg); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// inheritSiteSecurity makes a site's own "security" block override
+// "defaults"."security" field by field. json.Unmarshal allocates a new
+// zero-valued SecurityConfig for a non-nil pointer, so a site that set only
+// one field used to lose every default, and "block_dotfiles": true from the
+// defaults silently became false (.env and .git were served). Fields the site
+// does not mention now keep the defaults; an explicit false is kept.
+func inheritSiteSecurity(b []byte, cfg *Config) error {
+	var top struct {
+		Sites []map[string]json.RawMessage `json:"sites"`
+	}
+	if err := json.Unmarshal(b, &top); err != nil {
+		return err // already reported by the main decode
+	}
+	for i, raw := range top.Sites {
+		if i >= len(cfg.Sites) || cfg.Sites[i] == nil {
+			break
+		}
+		var sec json.RawMessage
+		for k, v := range raw {
+			if strings.EqualFold(k, "security") {
+				sec = v
+			}
+		}
+		if len(sec) == 0 || string(bytes.TrimSpace(sec)) == "null" {
+			continue // no block of its own: normalize copies the defaults
+		}
+		merged := cfg.Defaults.Security
+		if err := json.Unmarshal(sec, &merged); err != nil {
+			return fmt.Errorf("sites[%d].security: %w", i, err)
+		}
+		cfg.Sites[i].Security = &merged
+	}
+	return nil
 }
 
 func saveConfig(cfg *Config, path string) error {
@@ -724,6 +830,41 @@ func (c *Config) normalize() error {
 	if c.Limits.MaxBodyBytesMB <= 0 {
 		c.Limits.MaxBodyBytesMB = 64
 	}
+	if c.Limits.MaxConnectionsPerIP == 0 {
+		c.Limits.MaxConnectionsPerIP = 64
+	}
+	if c.Limits.ConnIPv6Prefix == 0 {
+		c.Limits.ConnIPv6Prefix = 64
+	}
+	if p := c.Limits.ConnIPv6Prefix; p < 32 || p > 128 {
+		return fmt.Errorf("limits.conn_ipv6_prefix = %d: must be 32..128", p)
+	}
+	if c.Limits.ConnIPv6NetPrefix == 0 {
+		c.Limits.ConnIPv6NetPrefix = min(48, c.Limits.ConnIPv6Prefix-1)
+	}
+	if p := c.Limits.ConnIPv6NetPrefix; p < 16 || p >= c.Limits.ConnIPv6Prefix {
+		return fmt.Errorf("limits.conn_ipv6_net_prefix = %d: must be 16..%d (shorter than conn_ipv6_prefix)", p, c.Limits.ConnIPv6Prefix-1)
+	}
+	if c.Limits.MaxConnectionsPerIPv6Net == 0 {
+		c.Limits.MaxConnectionsPerIPv6Net = -1
+		if c.Limits.MaxConnectionsPerIP > 0 {
+			c.Limits.MaxConnectionsPerIPv6Net = 4 * c.Limits.MaxConnectionsPerIP
+		}
+	}
+	if n, p := c.Limits.MaxConnectionsPerIPv6Net, c.Limits.MaxConnectionsPerIP; n > 0 && p > 0 && n < p {
+		return fmt.Errorf("limits.max_connections_per_ipv6_net (%d) is lower than max_connections_per_ip (%d)", n, p)
+	}
+	for i, o := range c.Limits.ConnectionLimitOverrides {
+		if len(parseCIDRs([]string{o.CIDR})) != 1 {
+			return fmt.Errorf("limits.connection_limit_overrides[%d]: invalid cidr %q", i, o.CIDR)
+		}
+		if o.Max == 0 || o.Max < -1 {
+			return fmt.Errorf("limits.connection_limit_overrides[%d]: max must be positive, or -1 for no limit", i)
+		}
+	}
+	if c.Limits.WriteIdleTimeoutSec == 0 {
+		c.Limits.WriteIdleTimeoutSec = 60
+	}
 	if c.Limits.ShutdownTimeoutSec <= 0 {
 		c.Limits.ShutdownTimeoutSec = 25
 	}
@@ -813,9 +954,22 @@ func (c *Config) normalize() error {
 			s.Auth.Realm = "Restricted"
 		}
 		if s.Auth.Enabled {
+			if len(s.Auth.Users) == 0 {
+				return fmt.Errorf("site %s: auth.enabled is true but auth.users is empty, so nobody could log in (add a user, or set auth.enabled to false)", s.Name)
+			}
 			for user, hash := range s.Auth.Users {
 				if _, _, _, err := parsePasswordHash(hash); err != nil {
-					return fmt.Errorf("site %s: auth.users[%q]: %v (generate one with: webhost hash PASSWORD)", s.Name, user, err)
+					return fmt.Errorf("site %s: auth.users[%q]: %v (generate one with: webhost hash)", s.Name, user, err)
+				}
+			}
+		}
+		for _, l := range []struct {
+			key  string
+			list []string
+		}{{"allow", s.ACL.Allow}, {"deny", s.ACL.Deny}} {
+			for j, entry := range l.list {
+				if !validCIDREntry(entry) {
+					return fmt.Errorf("site %s: acl.%s[%d]: invalid IP address or CIDR %q", s.Name, l.key, j, entry)
 				}
 			}
 		}
@@ -861,23 +1015,21 @@ func (c *Config) normalize() error {
 // Utilities
 // ============================================================================
 
+// randomToken returns n random bytes as base64url. Since Go 1.24
+// crypto/rand.Read never fails (the program crashes instead), so there is no
+// time-based fallback: a predictable "random" token is worse than no token.
 func randomToken(n int) string {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
+	rand.Read(b)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// randomID returns 64 random bits as 16 hex characters (file names, IDs).
 func randomID() string {
 	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 16)
-	}
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
-
-// pbkdf2SHA256 is an implementation of PBKDF2 on stdlib (RFC 2898) so as not to pull x/crypto.
 
 // secureTokenEqual compares secrets in constant time, whatever their length.
 func secureTokenEqual(provided, want string) bool {
@@ -908,8 +1060,8 @@ func isAllInterfacesListen(addr string) bool {
 	if host == "" || host == "[::]" {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsUnspecified() || host == "0"
+	ip := parseAddr(host)
+	return ip.IsValid() && ip.IsUnspecified() || host == "0"
 }
 
 // resolveUnderRoot joins candidate onto root and returns the result only if,
@@ -1016,7 +1168,7 @@ func ensureNoSymlinkComponents(root, target string) error {
 		return nil
 	}
 	cur := rootAbs
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+	for seg := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -1053,18 +1205,17 @@ func trustedProxiesBeyondLoopback(list []string) bool {
 		if s == "" {
 			continue
 		}
-		if ip := net.ParseIP(s); ip != nil {
+		if ip := parseAddr(s); ip.IsValid() {
 			if ip.IsLoopback() {
 				continue
 			}
 			return true
 		}
-		_, n, err := net.ParseCIDR(s)
+		n, err := parsePrefix(s)
 		if err != nil {
 			return true
 		}
-		ones, bits := n.Mask.Size()
-		if n.IP.IsLoopback() && ((bits == 32 && ones >= 8) || (bits == 128 && ones == 128)) {
+		if n.Addr().IsLoopback() && ((n.Addr().Is4() && n.Bits() >= 8) || (n.Addr().Is6() && n.Bits() == 128)) {
 			continue
 		}
 		return true
@@ -1072,37 +1223,24 @@ func trustedProxiesBeyondLoopback(list []string) bool {
 	return false
 }
 
+// pbkdf2SHA256 derives a key with the standard library's crypto/pbkdf2
+// (Go 1.24+, part of the Go FIPS 140-3 module). It returns nil on error, which
+// never compares equal to a stored key.
 func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
-	h := sha256.New
-	hashLen := sha256.Size
-	blocks := (keyLen + hashLen - 1) / hashLen
-	out := make([]byte, 0, blocks*hashLen)
-	buf := make([]byte, 4)
-	for block := 1; block <= blocks; block++ {
-		prf := hmac.New(h, password)
-		prf.Write(salt)
-		binary.BigEndian.PutUint32(buf, uint32(block))
-		prf.Write(buf)
-		u := prf.Sum(nil)
-		t := make([]byte, len(u))
-		copy(t, u)
-		for i := 1; i < iter; i++ {
-			prf.Reset()
-			prf.Write(u)
-			u = prf.Sum(u[:0])
-			for j := range t {
-				t[j] ^= u[j]
-			}
-		}
-		out = append(out, t...)
+	dk, err := pbkdf2.Key(sha256.New, string(password), salt, iter, keyLen)
+	if err != nil {
+		return nil
 	}
-	return out[:keyLen]
+	return dk
 }
 
-const pbkdf2Iterations = 210000
+// pbkdf2Iterations follows the OWASP Password Storage Cheat Sheet for
+// PBKDF2-HMAC-SHA256 (600,000). Hashes with fewer iterations still verify;
+// the server logs a reminder to regenerate them (see weakPasswordHashes).
+const pbkdf2Iterations = 600000
 
 // dummyPasswordHash equalises basic-auth timing for unknown users. Computed
-// lazily: a 210k-iteration PBKDF2 at package init would slow every CLI command.
+// lazily: a 600k-iteration PBKDF2 at package init would slow every CLI command.
 var dummyPasswordHash = sync.OnceValue(func() string { return hashPassword(randomToken(16)) })
 
 func hashPassword(password string) string {
@@ -1144,6 +1282,24 @@ func parsePasswordHash(encoded string) (iter int, salt, key []byte, err error) {
 	return iter, salt, key, nil
 }
 
+// weakPasswordHashes lists "site/user" for basic-auth hashes made with fewer
+// than pbkdf2Iterations iterations (for example by an older webhost).
+func weakPasswordHashes(cfg *Config) []string {
+	var out []string
+	for _, sc := range cfg.Sites {
+		if sc == nil || !sc.Auth.Enabled {
+			continue
+		}
+		for user, hash := range sc.Auth.Users {
+			if iter, _, _, err := parsePasswordHash(hash); err == nil && iter < pbkdf2Iterations {
+				out = append(out, sc.Name+"/"+user)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func verifyPassword(password, encoded string) bool {
 	iter, salt, want, err := parsePasswordHash(encoded)
 	if err != nil {
@@ -1153,34 +1309,84 @@ func verifyPassword(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-func parseCIDRs(list []string) []*net.IPNet {
-	out := make([]*net.IPNet, 0, len(list))
+// parseAddr parses an IP address the way net.ParseIP did: no zones, and an
+// IPv4-mapped IPv6 address ("::ffff:1.2.3.4") becomes plain IPv4, so it
+// matches IPv4 prefixes. The zero Addr means "not an address".
+func parseAddr(s string) netip.Addr {
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.Zone() != "" {
+		return netip.Addr{}
+	}
+	return a.Unmap()
+}
+
+// parsePrefix parses a CIDR into its masked form; IPv4-mapped prefixes
+// become IPv4 prefixes.
+func parsePrefix(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if a := p.Addr(); a.Is4In6() {
+		if p.Bits() < 96 {
+			return netip.Prefix{}, fmt.Errorf("%s: IPv4-mapped prefix shorter than /96", s)
+		}
+		p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+	}
+	return p.Masked(), nil
+}
+
+// parseCIDRs parses a list of CIDRs and single addresses into netip
+// prefixes (net/netip, Go 1.18: comparable values, no allocations).
+func parseCIDRs(list []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(list))
 	for _, s := range list {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
 		if !strings.Contains(s, "/") {
-			if ip := net.ParseIP(s); ip != nil {
-				bits := 32
-				if ip.To4() == nil {
-					bits = 128
-				}
-				out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			if ip := parseAddr(s); ip.IsValid() {
+				out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
 			}
 			continue
 		}
-		if _, n, err := net.ParseCIDR(s); err == nil {
+		if n, err := parsePrefix(s); err == nil {
 			out = append(out, n)
 		}
 	}
 	return out
 }
 
-func ipInAny(ip net.IP, nets []*net.IPNet) bool {
-	if ip == nil {
+// validCIDREntry reports whether parseCIDRs would keep the entry: a single
+// IP address or a CIDR prefix. Invalid entries used to be dropped silently.
+func validCIDREntry(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
 		return false
 	}
+	if !strings.Contains(s, "/") {
+		return parseAddr(s).IsValid()
+	}
+	_, err := parsePrefix(s)
+	return err == nil
+}
+
+func ipInAny(ip netip.Addr, nets []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// netIPInAny is ipInAny for crypto/x509's *net.IPNet constraints.
+func netIPInAny(ip net.IP, nets []*net.IPNet) bool {
 	for _, n := range nets {
 		if n.Contains(ip) {
 			return true
@@ -1204,24 +1410,13 @@ func hostOnly(hostport string) string {
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }
 
-func clientIP(r *http.Request) net.IP {
-	if v := r.Context().Value(ctxRealIP); v != nil {
-		if ip, ok := v.(net.IP); ok {
-			return ip
-		}
+// clientIP is the resolved client address (see realIPFrom); the zero Addr
+// when unknown.
+func clientIP(r *http.Request) netip.Addr {
+	if ip, ok := r.Context().Value(ctxRealIP).(netip.Addr); ok && ip.IsValid() {
+		return ip
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return net.ParseIP(host)
-}
-
-func atoiDefault(s string, def int) int {
-	if v, err := strconv.Atoi(s); err == nil {
-		return v
-	}
-	return def
+	return peerIPFromRemoteAddr(r.RemoteAddr)
 }
 
 func fileExists(p string) bool {
@@ -1247,7 +1442,7 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	enc := json.NewEncoder(w)
@@ -1348,52 +1543,65 @@ func (w *rotatingWriter) Close() error {
 	return nil
 }
 
-type logLevel int
-
-const (
-	levelDebug logLevel = iota
-	levelInfo
-	levelWarn
-	levelError
-)
-
-func parseLevel(s string) logLevel {
+func parseLevel(s string) slog.Level {
 	switch strings.ToLower(s) {
 	case "debug":
-		return levelDebug
+		return slog.LevelDebug
 	case "warn", "warning":
-		return levelWarn
+		return slog.LevelWarn
 	case "error":
-		return levelError
+		return slog.LevelError
 	default:
-		return levelInfo
+		return slog.LevelInfo
 	}
 }
 
-// Logger is the system log, written to stdout and to a file.
+// Logger is the system log, written to stdout and to a file. It is a thin
+// printf-style wrapper over log/slog: the level is a slog.LevelVar (changed
+// on reload), and the output is slog's text (logfmt) or JSON format.
 type Logger struct {
-	level atomic.Int32 // LogLevel; changes on reload
-	out   *log.Logger
+	level *slog.LevelVar
+	sl    *slog.Logger
 }
 
 func newLogger(level string, w io.Writer) *Logger {
-	l := &Logger{out: log.New(w, "", 0)}
-	l.level.Store(int32(parseLevel(level)))
-	return l
+	return newLoggerFormat(level, "text", w)
 }
 
-func (l *Logger) logf(lv logLevel, tag, format string, args ...interface{}) {
-	if int32(lv) < l.level.Load() {
+// newLoggerFormat makes a logger with format "text" (key=value) or "json".
+func newLoggerFormat(level, format string, w io.Writer) *Logger {
+	lv := new(slog.LevelVar)
+	lv.Set(parseLevel(level))
+	opts := &slog.HandlerOptions{Level: lv}
+	var h slog.Handler = slog.NewTextHandler(w, opts)
+	if strings.EqualFold(format, "json") {
+		h = slog.NewJSONHandler(w, opts)
+	}
+	return &Logger{level: lv, sl: slog.New(h)}
+}
+
+// SetLevel changes the level at run time (reload).
+func (l *Logger) SetLevel(level string) { l.level.Set(parseLevel(level)) }
+
+// Slog returns the underlying structured logger.
+func (l *Logger) Slog() *slog.Logger { return l.sl }
+
+// StdLogger adapts the logger for APIs that take a *log.Logger, such as
+// http.Server.ErrorLog; every line is logged at level lv.
+func (l *Logger) StdLogger(lv slog.Level) *log.Logger { return slog.NewLogLogger(l.sl.Handler(), lv) }
+
+func (l *Logger) logf(lv slog.Level, format string, args ...any) {
+	ctx := context.Background()
+	if !l.sl.Enabled(ctx, lv) {
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
-	l.out.Printf("%s %-5s %s", time.Now().Format("2006-01-02T15:04:05.000Z07:00"), tag, msg)
+	l.sl.Log(ctx, lv, fmt.Sprintf(format, args...))
 }
 
-func (l *Logger) Debugf(f string, a ...interface{}) { l.logf(levelDebug, "DEBUG", f, a...) }
-func (l *Logger) Infof(f string, a ...interface{})  { l.logf(levelInfo, "INFO", f, a...) }
-func (l *Logger) Warnf(f string, a ...interface{})  { l.logf(levelWarn, "WARN", f, a...) }
-func (l *Logger) Errorf(f string, a ...interface{}) { l.logf(levelError, "ERROR", f, a...) }
+func (l *Logger) Debugf(f string, a ...any) { l.logf(slog.LevelDebug, f, a...) }
+func (l *Logger) Infof(f string, a ...any)  { l.logf(slog.LevelInfo, f, a...) }
+func (l *Logger) Warnf(f string, a ...any)  { l.logf(slog.LevelWarn, f, a...) }
+func (l *Logger) Errorf(f string, a ...any) { l.logf(slog.LevelError, f, a...) }
 
 // accessLogger writes combined or JSON access lines.
 type accessLogger struct {
@@ -1480,8 +1688,13 @@ type Metrics struct {
 	mu         sync.RWMutex
 	sites      map[string]*siteMetrics
 	started    time.Time
-	inFlight   int64
-	totalConns int64
+	inFlight   atomic.Int64
+	totalConns atomic.Int64
+	// connRejected: connections refused by a connection limit;
+	// connEvicted: idle keep-alive connections closed to admit a new one
+	// from the same client.
+	connRejected atomic.Int64
+	connEvicted  atomic.Int64
 }
 
 func newMetrics() *Metrics {
@@ -1566,9 +1779,13 @@ func (m *Metrics) writeProm(w io.Writer) {
 	fmt.Fprintf(&b, "# HELP webhost_uptime_seconds Uptime\n# TYPE webhost_uptime_seconds gauge\n")
 	fmt.Fprintf(&b, "webhost_uptime_seconds %.3f\n", time.Since(m.started).Seconds())
 	fmt.Fprintf(&b, "# HELP webhost_requests_in_flight In-flight requests\n# TYPE webhost_requests_in_flight gauge\n")
-	fmt.Fprintf(&b, "webhost_requests_in_flight %d\n", atomic.LoadInt64(&m.inFlight))
+	fmt.Fprintf(&b, "webhost_requests_in_flight %d\n", m.inFlight.Load())
 	fmt.Fprintf(&b, "# HELP webhost_connections_total Total accepted connections\n# TYPE webhost_connections_total counter\n")
-	fmt.Fprintf(&b, "webhost_connections_total %d\n", atomic.LoadInt64(&m.totalConns))
+	fmt.Fprintf(&b, "webhost_connections_total %d\n", m.totalConns.Load())
+	fmt.Fprintf(&b, "# HELP webhost_connections_rejected_total Connections refused by a connection limit\n# TYPE webhost_connections_rejected_total counter\n")
+	fmt.Fprintf(&b, "webhost_connections_rejected_total %d\n", m.connRejected.Load())
+	fmt.Fprintf(&b, "# HELP webhost_connections_evicted_total Idle connections closed to admit a new one from the same client\n# TYPE webhost_connections_evicted_total counter\n")
+	fmt.Fprintf(&b, "webhost_connections_evicted_total %d\n", m.connEvicted.Load())
 
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -1584,7 +1801,7 @@ func (m *Metrics) writeProm(w io.Writer) {
 		names = append(names, n)
 	}
 	m.mu.RUnlock()
-	sort.Strings(names)
+	slices.Sort(names)
 
 	type snapshot struct {
 		name string
@@ -1600,7 +1817,7 @@ func (m *Metrics) writeProm(w io.Writer) {
 		for k := range s.sm.requests {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			parts := strings.SplitN(k, "|", 2)
 			fmt.Fprintf(&b, "webhost_http_requests_total{site=%q,method=%q,code=%q} %d\n",
@@ -1633,7 +1850,7 @@ func (m *Metrics) writeProm(w io.Writer) {
 		for u := range s.sm.upstreamUp {
 			ups = append(ups, u)
 		}
-		sort.Strings(ups)
+		slices.Sort(ups)
 		for _, u := range ups {
 			fmt.Fprintf(&b, "webhost_upstream_healthy{site=%q,upstream=%q} %d\n", escapeLabel(s.name), escapeLabel(u), s.sm.upstreamUp[u])
 		}
@@ -1653,10 +1870,10 @@ type bucket struct {
 
 type rateLimiter struct {
 	mu      sync.Mutex
-	buckets map[string]*bucket
+	buckets map[netip.Prefix]*bucket
 	rate    float64
 	burst   float64
-	exempt  []*net.IPNet
+	exempt  []netip.Prefix
 }
 
 func newRateLimiter(rps float64, burst int, exempt []string) *rateLimiter {
@@ -1667,15 +1884,15 @@ func newRateLimiter(rps float64, burst int, exempt []string) *rateLimiter {
 		burst = int(rps * 4)
 	}
 	return &rateLimiter{
-		buckets: map[string]*bucket{},
+		buckets: map[netip.Prefix]*bucket{},
 		rate:    rps,
 		burst:   float64(burst),
 		exempt:  parseCIDRs(exempt),
 	}
 }
 
-func (rl *rateLimiter) allow(ip net.IP) bool {
-	if ip == nil {
+func (rl *rateLimiter) allow(ip netip.Addr) bool {
+	if !ip.IsValid() {
 		return true
 	}
 	if ipInAny(ip, rl.exempt) {
@@ -1713,11 +1930,13 @@ const rateLimitMaxBuckets = 100000
 
 // rateLimitKey: IPv4 by address, IPv6 by /64 prefix, which is usually
 // assigned to a single client as a whole.
-func rateLimitKey(ip net.IP) string {
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4.String()
+func rateLimitKey(ip netip.Addr) netip.Prefix {
+	ip = ip.Unmap()
+	if ip.Is4() {
+		return netip.PrefixFrom(ip, 32)
 	}
-	return ip.Mask(net.CIDRMask(64, 128)).String()
+	p, _ := ip.WithZone("").Prefix(64)
+	return p
 }
 
 // evictLocked frees space in a full table. A full bucket is no different
@@ -1778,6 +1997,8 @@ type certManager struct {
 	acme      *acmeClient
 	acmeHosts map[string]bool
 	renewDays int
+	caNames   []string             // extra names for a new CA's Name Constraints
+	ari       map[string]ariWindow // ARI certificate ID -> suggested window
 
 	// allowHost reports whether a self-signed certificate may be minted for
 	// an SNI name and under which name: exact domains mint for themselves,
@@ -1800,7 +2021,46 @@ func validSNIHost(h string) bool {
 	return !strings.Contains(h, "..")
 }
 
-func newCertManager(dir string, lg *Logger) (*certManager, error) {
+// localCADomains are the names a newly created local CA may sign for (X.509
+// Name Constraints), besides the configured non-ACME domains: development
+// names and reserved TLDs. With constraints, a leaked ca.key cannot be used
+// to forge a certificate for an outside site (a bank, a mail provider) on
+// machines that trusted the CA.
+var localCADomains = []string{"localhost", "test", "internal", "local", "lan", "home", "home.arpa",
+	"invalid", "example", "localdomain", "corp", "intranet"}
+
+// localCAIPRanges are the IP ranges the local CA may sign for.
+var localCAIPRanges = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+	"100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"}
+
+// localCAValidity is the lifetime of a new local CA (it was 10 years). When
+// it expires a new one is created and has to be trusted again.
+const localCAValidity = 3 * 365 * 24 * time.Hour
+
+// localCANames returns the extra names (beyond localCADomains) for the CA's
+// constraints from a config: domains of TLS sites that do not use ACME.
+func localCANames(cfg *Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	for _, sc := range cfg.Sites {
+		if sc == nil || !sc.TLS.Enabled || sc.TLS.ACME {
+			continue
+		}
+		for _, d := range sc.Domains {
+			d = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+			d = strings.TrimPrefix(d, "*.")
+			if d == "" || d == "*" {
+				continue
+			}
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func newCertManager(dir string, lg *Logger, caNames ...string) (*certManager, error) {
 	for _, d := range []string{dir, filepath.Join(dir, "local"), filepath.Join(dir, "acme")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
@@ -1809,12 +2069,72 @@ func newCertManager(dir string, lg *Logger) (*certManager, error) {
 	cm := &certManager{
 		dir: dir, log: lg,
 		cache: map[string]*tls.Certificate{}, manual: map[string]*tls.Certificate{},
-		acmeHosts: map[string]bool{}, renewDays: 30,
+		acmeHosts: map[string]bool{}, renewDays: 30, ari: map[string]ariWindow{},
+		caNames: caNames,
 	}
 	if err := cm.loadOrCreateCA(); err != nil {
 		return nil, err
 	}
 	return cm, nil
+}
+
+// caConstraints builds the Name Constraints for a new local CA.
+func (cm *certManager) caConstraints() ([]string, []*net.IPNet) {
+	dns := slices.Clone(localCADomains)
+	var ips []*net.IPNet
+	for _, c := range localCAIPRanges {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			ips = append(ips, n)
+		}
+	}
+	for _, name := range cm.caNames {
+		if ip := net.ParseIP(name); ip != nil {
+			if !netIPInAny(ip, ips) {
+				bits := 128
+				if ip.To4() != nil {
+					ip, bits = ip.To4(), 32
+				}
+				ips = append(ips, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			}
+			continue
+		}
+		if !caNamePermitted(dns, name) {
+			dns = append(dns, name)
+		}
+	}
+	return dns, ips
+}
+
+// caNamePermitted reports whether name falls under one of the permitted
+// DNS constraints ("test" covers "test" and "a.test").
+func caNamePermitted(permitted []string, name string) bool {
+	name = strings.ToLower(strings.TrimPrefix(name, "*."))
+	for _, p := range permitted {
+		p = strings.ToLower(strings.TrimPrefix(p, "."))
+		if name == p || strings.HasSuffix(name, "."+p) {
+			return true
+		}
+	}
+	return false
+}
+
+// caAllows reports whether the CA in use may sign for host: true for a CA
+// without constraints (created by an older version).
+func (cm *certManager) caAllows(host string) bool {
+	ca := cm.caCert
+	if ca == nil {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if len(ca.PermittedIPRanges) == 0 {
+			return true
+		}
+		return netIPInAny(ip, ca.PermittedIPRanges)
+	}
+	if len(ca.PermittedDNSDomains) == 0 {
+		return true
+	}
+	return caNamePermitted(ca.PermittedDNSDomains, host)
 }
 
 func (cm *certManager) caPaths() (string, string) {
@@ -1840,13 +2160,9 @@ func (cm *certManager) loadOrCreateCA() error {
 		if err != nil {
 			return err
 		}
-		kblk, _ := pem.Decode(keyPEM)
-		if kblk == nil {
-			return errors.New("corrupt ca.key")
-		}
-		key, err := x509.ParseECPrivateKey(kblk.Bytes)
+		key, err := parseECKeyPEM(keyPEM)
 		if err != nil {
-			return err
+			return fmt.Errorf("ca.key: %w", err)
 		}
 		if time.Now().Before(cert.NotAfter) {
 			cm.caCert, cm.caKey, cm.caPEM = cert, key, crtPEM
@@ -1863,18 +2179,28 @@ func (cm *certManager) loadOrCreateCA() error {
 	if err != nil {
 		return err
 	}
+	permittedDNS, permittedIPs := cm.caConstraints()
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   appName + " local CA",
 			Organization: []string{appName},
 		},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().AddDate(10, 0, 0),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		MaxPathLen:            1,
+		NotBefore:                   time.Now().Add(-time.Hour),
+		NotAfter:                    time.Now().Add(localCAValidity),
+		PermittedDNSDomainsCritical: true,
+		PermittedDNSDomains:         permittedDNS,
+		PermittedIPRanges:           permittedIPs,
+		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid:       true,
+		IsCA:                        true,
+		MaxPathLenZero:              true, // it signs only end-entity certificates
+		// Only TLS server certificates: an EKU on the CA limits the chain,
+		// and "invalid" admits no real e-mail address or URI, so a leaked key
+		// cannot mint S/MIME or code-signing certificates either.
+		ExtKeyUsage:             []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		PermittedEmailAddresses: []string{"invalid"},
+		PermittedURIDomains:     []string{"invalid"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
 	if err != nil {
@@ -1885,11 +2211,10 @@ func (cm *certManager) loadOrCreateCA() error {
 		return err
 	}
 	crtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	kb, err := x509.MarshalECPrivateKey(key)
+	keyPEM, err := marshalECKeyPEM(key)
 	if err != nil {
 		return err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
 	if err := os.WriteFile(crtPath, crtPEM, 0o644); err != nil {
 		return err
 	}
@@ -1908,12 +2233,10 @@ func (cm *certManager) selfSigned(host string) (*tls.Certificate, error) {
 	keyPath := filepath.Join(cm.dir, "local", safe+".key")
 
 	if fileExists(crtPath) && fileExists(keyPath) {
-		if c, err := tls.LoadX509KeyPair(crtPath, keyPath); err == nil {
-			if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
-				if time.Now().Before(leaf.NotAfter.Add(-24 * time.Hour)) {
-					c.Leaf = leaf
-					return &c, nil
-				}
+		// Since Go 1.23 the key pair functions fill in c.Leaf themselves.
+		if c, err := tls.LoadX509KeyPair(crtPath, keyPath); err == nil && c.Leaf != nil {
+			if time.Now().Before(c.Leaf.NotAfter.Add(-24 * time.Hour)) {
+				return &c, nil
 			}
 		}
 	}
@@ -1931,16 +2254,19 @@ func (cm *certManager) selfSigned(host string) (*tls.Certificate, error) {
 		Subject:      pkix.Name{CommonName: host, Organization: []string{appName + " self-signed"}},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().AddDate(0, 0, 397),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:     x509.KeyUsageDigitalSignature, // KeyEncipherment is for RSA key transport only
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		tpl.IPAddresses = []net.IP{ip}
 	} else {
+		// Only the name itself. A "*.host" SAN used to be added to every
+		// certificate; wildcard site domains mint their own wildcard.
 		tpl.DNSNames = []string{host}
-		if !strings.HasPrefix(host, "*.") && strings.Count(host, ".") >= 1 {
-			tpl.DNSNames = append(tpl.DNSNames, "*."+host)
-		}
+	}
+	if !cm.caAllows(host) {
+		cm.log.Warnf("tls: %s is outside the local CA's name constraints, browsers will reject its certificate; "+
+			"move ca.crt/ca.key aside and restart to create a CA that includes it", host)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, cm.caCert, &key.PublicKey, cm.caKey)
 	if err != nil {
@@ -1948,20 +2274,16 @@ func (cm *certManager) selfSigned(host string) (*tls.Certificate, error) {
 	}
 	crtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	crtPEM = append(crtPEM, cm.caPEM...)
-	kb, err := x509.MarshalECPrivateKey(key)
+	keyPEM, err := marshalECKeyPEM(key)
 	if err != nil {
 		return nil, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
 	_ = os.WriteFile(crtPath, crtPEM, 0o644)
 	_ = os.WriteFile(keyPath, keyPEM, 0o600)
 
 	c, err := tls.X509KeyPair(crtPEM, keyPEM)
 	if err != nil {
 		return nil, err
-	}
-	if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
-		c.Leaf = leaf
 	}
 	return &c, nil
 }
@@ -1971,9 +2293,6 @@ func loadKeyPair(certFile, keyFile string) (*tls.Certificate, error) {
 	c, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, err
-	}
-	if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
-		c.Leaf = leaf
 	}
 	return &c, nil
 }
@@ -2050,7 +2369,7 @@ func (cm *certManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certific
 		}
 	}
 	allowed := host == localIP
-	if !allowed && (net.ParseIP(host) != nil || validSNIHost(host)) {
+	if !allowed && (parseAddr(host).IsValid() || validSNIHost(host)) {
 		if cm.allowHost == nil {
 			allowed = true
 		} else if mintAs, ok := cm.allowHost(host); ok {
@@ -2077,8 +2396,8 @@ func (cm *certManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certific
 func (cm *certManager) acmeChallengeHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const prefix = "/.well-known/acme-challenge/"
-		if strings.HasPrefix(r.URL.Path, prefix) {
-			token := strings.TrimPrefix(r.URL.Path, prefix)
+		if after, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+			token := after
 			if v, ok := cm.challenges.Load(token); ok {
 				w.Header().Set("Content-Type", "text/plain")
 				_, _ = io.WriteString(w, v.(string))
@@ -2091,24 +2410,33 @@ func (cm *certManager) acmeChallengeHandler(next http.Handler) http.Handler {
 	})
 }
 
+// acmeDirectory is the ACME directory object (RFC 8555 §7.1.1) with the
+// renewalInfo endpoint (RFC 9773) and the profiles list (draft-ietf-acme-profiles).
+type acmeDirectory struct {
+	NewNonce    string `json:"newNonce"`
+	NewAccount  string `json:"newAccount"`
+	NewOrder    string `json:"newOrder"`
+	RevokeCert  string `json:"revokeCert"`
+	KeyChange   string `json:"keyChange"`
+	RenewalInfo string `json:"renewalInfo"`
+	Meta        struct {
+		Profiles map[string]string `json:"profiles"`
+	} `json:"meta"`
+}
+
 type acmeClient struct {
 	dirURL   string
 	email    string
 	agreeTOS bool
-	dir      struct {
-		NewNonce   string `json:"newNonce"`
-		NewAccount string `json:"newAccount"`
-		NewOrder   string `json:"newOrder"`
-		RevokeCert string `json:"revokeCert"`
-		KeyChange  string `json:"keyChange"`
-	}
-	key    *ecdsa.PrivateKey
-	kid    string
-	nonce  string
-	mu     sync.Mutex
-	client *http.Client
-	cm     *certManager
-	log    *Logger
+	profile  string
+	dir      acmeDirectory
+	key      *ecdsa.PrivateKey
+	kid      string
+	nonce    string
+	mu       sync.Mutex
+	client   *http.Client
+	cm       *certManager
+	log      *Logger
 }
 
 func newACMEClient(cm *certManager, cfg ACMEConfig, lg *Logger) (*acmeClient, error) {
@@ -2122,7 +2450,8 @@ func newACMEClient(cm *certManager, cfg ACMEConfig, lg *Logger) (*acmeClient, er
 	}
 	a := &acmeClient{
 		dirURL: cfg.DirectoryURL, email: cfg.Email, agreeTOS: cfg.AgreeTOS,
-		client: client, cm: cm, log: lg,
+		profile: strings.TrimSpace(cfg.Profile),
+		client:  client, cm: cm, log: lg,
 	}
 	if err := cm.switchACMEDirectory(cfg.DirectoryURL); err != nil {
 		lg.Warnf("acme: %v", err)
@@ -2133,13 +2462,12 @@ func newACMEClient(cm *certManager, cfg ACMEConfig, lg *Logger) (*acmeClient, er
 		if err != nil {
 			return nil, err
 		}
-		blk, _ := pem.Decode(b)
-		if blk == nil {
-			return nil, errors.New("corrupt account.key")
-		}
-		k, err := x509.ParseECPrivateKey(blk.Bytes)
+		k, err := parseECKeyPEM(b)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("account.key: %w", err)
+		}
+		if k.Curve != elliptic.P256() {
+			return nil, errors.New("account.key: only P-256 (ES256) account keys are supported")
 		}
 		a.key = k
 	} else {
@@ -2147,11 +2475,11 @@ func newACMEClient(cm *certManager, cfg ACMEConfig, lg *Logger) (*acmeClient, er
 		if err != nil {
 			return nil, err
 		}
-		der, err := x509.MarshalECPrivateKey(k)
+		keyPEM, err := marshalECKeyPEM(k)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 			return nil, err
 		}
 		a.key = k
@@ -2206,15 +2534,49 @@ func (cm *certManager) switchACMEDirectory(dirURL string) error {
 	return os.WriteFile(marker, []byte(dirURL+"\n"), 0o600)
 }
 
+// marshalECKeyPEM encodes an EC private key as PKCS#8 ("PRIVATE KEY"),
+// the format most tools expect today. parseECKeyPEM also reads the older
+// SEC 1 "EC PRIVATE KEY" files written by earlier versions.
+func marshalECKeyPEM(k *ecdsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+func parseECKeyPEM(b []byte) (*ecdsa.PrivateKey, error) {
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		return nil, errors.New("not a PEM file")
+	}
+	switch blk.Type {
+	case "EC PRIVATE KEY":
+		return x509.ParseECPrivateKey(blk.Bytes)
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		ek, ok := k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("key type %T, want ECDSA", k)
+		}
+		return ek, nil
+	}
+	return nil, fmt.Errorf("unexpected PEM block %q", blk.Type)
+}
+
 func b64u(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func (a *acmeClient) jwk() map[string]string {
-	x := a.key.PublicKey.X.Bytes()
-	y := a.key.PublicKey.Y.Bytes()
-	xb, yb := make([]byte, 32), make([]byte, 32)
-	copy(xb[32-len(x):], x)
-	copy(yb[32-len(y):], y)
-	return map[string]string{"crv": "P-256", "kty": "EC", "x": b64u(xb), "y": b64u(yb)}
+	// PublicKey.Bytes (Go 1.25) is the uncompressed point 0x04 || X || Y with
+	// fixed-size coordinates; the big.Int X and Y fields are deprecated.
+	pt, err := a.key.PublicKey.Bytes()
+	if err != nil || len(pt) != 65 {
+		panic("acme: account key is not a valid P-256 key")
+	}
+	return map[string]string{"crv": "P-256", "kty": "EC", "x": b64u(pt[1:33]), "y": b64u(pt[33:])}
 }
 
 func (a *acmeClient) thumbprint() string {
@@ -2224,19 +2586,52 @@ func (a *acmeClient) thumbprint() string {
 	return b64u(sum[:])
 }
 
-func (a *acmeClient) loadDirectory() error {
-	if a.dir.NewOrder != "" {
+func (a *acmeClient) loadDirectory(ctx context.Context) error {
+	a.mu.Lock()
+	loaded := a.dir.NewOrder != ""
+	a.mu.Unlock()
+	if loaded {
 		return nil
 	}
-	resp, err := a.client.Get(a.dirURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.dirURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := a.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&a.dir)
+	var dir acmeDirectory
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&dir); err != nil {
+		return err
+	}
+	if dir.NewOrder == "" || dir.NewNonce == "" || dir.NewAccount == "" {
+		return errors.New("acme: directory is missing newNonce/newAccount/newOrder")
+	}
+	a.mu.Lock()
+	a.dir = dir
+	a.mu.Unlock()
+	if a.profile != "" && len(dir.Meta.Profiles) > 0 {
+		if _, ok := dir.Meta.Profiles[a.profile]; !ok {
+			a.log.Warnf("acme: the server does not offer profile %q (offered: %s) — ordering without a profile",
+				a.profile, strings.Join(slices.Sorted(maps.Keys(dir.Meta.Profiles)), ", "))
+		}
+	}
+	return nil
 }
 
-func (a *acmeClient) getNonce() (string, error) {
+// orderProfile is the profile to put into newOrder: the configured one, if
+// the server lists it in its directory (servers without profile support list
+// none, and an unknown "profile" field would make them reject the order).
+func (a *acmeClient) orderProfile() string {
+	if _, ok := a.dir.Meta.Profiles[a.profile]; ok && a.profile != "" {
+		return a.profile
+	}
+	return ""
+}
+
+func (a *acmeClient) getNonce(ctx context.Context) (string, error) {
 	a.mu.Lock()
 	n := a.nonce
 	a.nonce = ""
@@ -2244,7 +2639,7 @@ func (a *acmeClient) getNonce() (string, error) {
 	if n != "" {
 		return n, nil
 	}
-	req, err := http.NewRequest(http.MethodHead, a.dir.NewNonce, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, a.dir.NewNonce, nil)
 	if err != nil {
 		return "", err
 	}
@@ -2261,14 +2656,14 @@ func (a *acmeClient) getNonce() (string, error) {
 }
 
 // post sends a signed JWS request (payload == nil → POST-as-GET).
-func (a *acmeClient) post(url string, payload interface{}) (*http.Response, []byte, error) {
+func (a *acmeClient) post(ctx context.Context, url string, payload any) (*http.Response, []byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		nonce, err := a.getNonce()
+	for range 3 {
+		nonce, err := a.getNonce(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		protected := map[string]interface{}{"alg": "ES256", "nonce": nonce, "url": url}
+		protected := map[string]any{"alg": "ES256", "nonce": nonce, "url": url}
 		if a.kid != "" {
 			protected["kid"] = a.kid
 		} else {
@@ -2288,19 +2683,19 @@ func (a *acmeClient) post(url string, payload interface{}) (*http.Response, []by
 		}
 		signing := b64u(ph) + "." + pl
 		sum := sha256.Sum256([]byte(signing))
+		// JWS ES256 wants the raw r || s form (RFC 7518 §3.4), not ASN.1.
 		r, s, err := ecdsa.Sign(rand.Reader, a.key, sum[:])
 		if err != nil {
 			return nil, nil, err
 		}
 		sig := make([]byte, 64)
-		rb, sb := r.Bytes(), s.Bytes()
-		copy(sig[32-len(rb):32], rb)
-		copy(sig[64-len(sb):], sb)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
 		body, err := json.Marshal(map[string]string{"protected": b64u(ph), "payload": pl, "signature": b64u(sig)})
 		if err != nil {
 			return nil, nil, err
 		}
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2308,6 +2703,9 @@ func (a *acmeClient) post(url string, payload interface{}) (*http.Response, []by
 		req.Header.Set("User-Agent", appName+"/"+version)
 		resp, err := a.client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
 			lastErr = err
 			continue
 		}
@@ -2323,7 +2721,7 @@ func (a *acmeClient) post(url string, payload interface{}) (*http.Response, []by
 			continue
 		}
 		if resp.StatusCode >= 400 {
-			return resp, data, fmt.Errorf("acme %s: %d %s", url, resp.StatusCode, strings.TrimSpace(string(data)))
+			return resp, data, &acmeError{url: url, status: resp.StatusCode, body: strings.TrimSpace(string(data))}
 		}
 		return resp, data, nil
 	}
@@ -2333,18 +2731,55 @@ func (a *acmeClient) post(url string, payload interface{}) (*http.Response, []by
 	return nil, nil, lastErr
 }
 
-func (a *acmeClient) register() error {
-	if err := a.loadDirectory(); err != nil {
+// acmeError is an error response from the ACME server (RFC 8555 §6.7).
+type acmeError struct {
+	url    string
+	status int
+	body   string
+}
+
+func (e *acmeError) Error() string { return fmt.Sprintf("acme %s: %d %s", e.url, e.status, e.body) }
+
+// acmeRetryAfter returns how long the server asked us to wait before polling
+// again (RFC 8555 §8.2, RFC 9773 §4.3), clamped to [min, max]; def if absent.
+func acmeRetryAfter(resp *http.Response, def, minD, maxD time.Duration) time.Duration {
+	d := def
+	if resp != nil {
+		if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+			if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
+				d = time.Duration(sec) * time.Second
+			} else if t, err := http.ParseTime(v); err == nil {
+				d = time.Until(t)
+			}
+		}
+	}
+	return min(max(d, minD), maxD)
+}
+
+// sleepCtx waits for d or until ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (a *acmeClient) register(ctx context.Context) error {
+	if err := a.loadDirectory(ctx); err != nil {
 		return err
 	}
 	if a.kid != "" {
 		return nil
 	}
-	payload := map[string]interface{}{"termsOfServiceAgreed": a.agreeTOS}
+	payload := map[string]any{"termsOfServiceAgreed": a.agreeTOS}
 	if a.email != "" {
 		payload["contact"] = []string{"mailto:" + a.email}
 	}
-	resp, _, err := a.post(a.dir.NewAccount, payload)
+	resp, _, err := a.post(ctx, a.dir.NewAccount, payload)
 	if err != nil {
 		return err
 	}
@@ -2379,19 +2814,36 @@ type acmeAuthz struct {
 	} `json:"challenges"`
 }
 
-// obtain gets a certificate for a set of domains (the first one is the CN).
-func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
+// obtain gets a certificate for a set of domains. replaces is the ARI
+// certificate ID of the certificate being renewed ("" for a new one).
+func (a *acmeClient) obtain(ctx context.Context, domains []string, replaces string) (*tls.Certificate, error) {
 	if !a.agreeTOS {
 		return nil, errors.New("acme: terms of service not accepted (acme.agree_tos=false)")
 	}
-	if err := a.register(); err != nil {
+	if err := a.register(ctx); err != nil {
 		return nil, err
 	}
 	ids := make([]map[string]string, 0, len(domains))
 	for _, d := range domains {
 		ids = append(ids, map[string]string{"type": "dns", "value": d})
 	}
-	resp, data, err := a.post(a.dir.NewOrder, map[string]interface{}{"identifiers": ids})
+	newOrder := map[string]any{"identifiers": ids}
+	if p := a.orderProfile(); p != "" {
+		newOrder["profile"] = p
+	}
+	if replaces != "" && a.dir.RenewalInfo != "" {
+		newOrder["replaces"] = replaces // RFC 9773 §5
+	}
+	resp, data, err := a.post(ctx, a.dir.NewOrder, newOrder)
+	if err != nil && newOrder["replaces"] != nil {
+		// The predecessor may already be replaced or unknown to this
+		// account (e.g. after a directory switch): order without it.
+		var ae *acmeError
+		if errors.As(err, &ae) && ae.status < 500 {
+			delete(newOrder, "replaces")
+			resp, data, err = a.post(ctx, a.dir.NewOrder, newOrder)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2402,7 +2854,7 @@ func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
 	}
 
 	for _, authzURL := range order.Authorizations {
-		_, ad, err := a.post(authzURL, nil)
+		_, ad, err := a.post(ctx, authzURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -2425,58 +2877,33 @@ func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
 		}
 		keyAuth := token + "." + a.thumbprint()
 		a.cm.challenges.Store(token, keyAuth)
-
-		if _, _, err := a.post(chURL, map[string]string{}); err != nil {
-			a.cm.challenges.Delete(token)
+		err = a.waitAuthz(ctx, chURL, authzURL, az.Identifier.Value)
+		a.cm.challenges.Delete(token)
+		if err != nil {
 			return nil, err
 		}
-		deadline := time.Now().Add(2 * time.Minute)
-		for {
-			time.Sleep(2 * time.Second)
-			_, pd, err := a.post(authzURL, nil)
-			if err != nil {
-				a.cm.challenges.Delete(token)
-				return nil, err
-			}
-			var st acmeAuthz
-			if err := json.Unmarshal(pd, &st); err != nil {
-				a.cm.challenges.Delete(token)
-				return nil, err
-			}
-			if st.Status == "valid" {
-				break
-			}
-			if st.Status == "invalid" || st.Status == "revoked" || st.Status == "expired" {
-				a.cm.challenges.Delete(token)
-				return nil, fmt.Errorf("acme: validation for %s finished with status %s", az.Identifier.Value, st.Status)
-			}
-			if time.Now().After(deadline) {
-				a.cm.challenges.Delete(token)
-				return nil, fmt.Errorf("acme: validation timeout for %s", az.Identifier.Value)
-			}
-		}
-		a.cm.challenges.Delete(token)
 	}
 
 	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject:            pkix.Name{CommonName: domains[0]},
-		DNSNames:           domains,
-		SignatureAlgorithm: x509.ECDSAWithSHA256,
-	}, certKey)
+	// No CommonName: the names live in the SAN extension, and CAs such as
+	// Let's Encrypt leave CN out of certificates from their newer profiles.
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: domains}, certKey)
 	if err != nil {
 		return nil, err
 	}
-	if _, fd, err := a.post(order.Finalize, map[string]string{"csr": b64u(csrDER)}); err != nil {
+	fresp, fd, err := a.post(ctx, order.Finalize, map[string]string{"csr": b64u(csrDER)})
+	if err != nil {
 		return nil, err
-	} else if err := json.Unmarshal(fd, &order); err != nil {
+	}
+	if err := json.Unmarshal(fd, &order); err != nil {
 		return nil, err
 	}
 
 	deadline := time.Now().Add(2 * time.Minute)
+	last := fresp
 	for order.Status != "valid" {
 		if order.Status == "invalid" {
 			return nil, errors.New("acme: order rejected")
@@ -2484,11 +2911,14 @@ func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
 		if time.Now().After(deadline) {
 			return nil, errors.New("acme: order finalization timeout")
 		}
-		time.Sleep(2 * time.Second)
-		_, od, err := a.post(orderURL, nil)
+		if err := sleepCtx(ctx, acmeRetryAfter(last, 2*time.Second, time.Second, 30*time.Second)); err != nil {
+			return nil, err
+		}
+		oresp, od, err := a.post(ctx, orderURL, nil)
 		if err != nil {
 			return nil, err
 		}
+		last = oresp
 		if err := json.Unmarshal(od, &order); err != nil {
 			return nil, err
 		}
@@ -2496,15 +2926,14 @@ func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
 	if order.Certificate == "" {
 		return nil, errors.New("acme: empty certificate URL")
 	}
-	_, chain, err := a.post(order.Certificate, nil)
+	_, chain, err := a.post(ctx, order.Certificate, nil)
 	if err != nil {
 		return nil, err
 	}
-	kb, err := x509.MarshalECPrivateKey(certKey)
+	keyPEM, err := marshalECKeyPEM(certKey)
 	if err != nil {
 		return nil, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
 
 	safe := strings.ReplaceAll(domains[0], "*", "_wildcard")
 	_ = os.WriteFile(filepath.Join(a.cm.dir, "acme", safe+".crt"), chain, 0o644)
@@ -2514,40 +2943,201 @@ func (a *acmeClient) obtain(domains []string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
-		c.Leaf = leaf
-	}
 	a.log.Infof("acme: obtained certificate for %s (valid until %s)", domains[0], c.Leaf.NotAfter.Format(time.RFC3339))
 	return &c, nil
 }
 
+// waitAuthz triggers the challenge and polls the authorization until it is
+// valid, honouring Retry-After.
+func (a *acmeClient) waitAuthz(ctx context.Context, chURL, authzURL, name string) error {
+	resp, _, err := a.post(ctx, chURL, map[string]string{})
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		if err := sleepCtx(ctx, acmeRetryAfter(resp, 2*time.Second, time.Second, 30*time.Second)); err != nil {
+			return err
+		}
+		var pd []byte
+		resp, pd, err = a.post(ctx, authzURL, nil)
+		if err != nil {
+			return err
+		}
+		var st acmeAuthz
+		if err := json.Unmarshal(pd, &st); err != nil {
+			return err
+		}
+		switch st.Status {
+		case "valid":
+			return nil
+		case "invalid", "revoked", "expired", "deactivated":
+			return fmt.Errorf("acme: validation for %s finished with status %s", name, st.Status)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("acme: validation timeout for %s", name)
+		}
+	}
+}
+
+// ariCertID is the ACME Renewal Information certificate identifier
+// (RFC 9773 §4.1): base64url(AKI keyIdentifier) "." base64url(serial DER).
+func ariCertID(leaf *x509.Certificate) string {
+	if leaf == nil || len(leaf.AuthorityKeyId) == 0 || leaf.SerialNumber == nil {
+		return ""
+	}
+	serial := leaf.SerialNumber.Bytes()
+	if len(serial) == 0 || serial[0]&0x80 != 0 {
+		serial = append([]byte{0}, serial...) // DER INTEGER is two's complement
+	}
+	return b64u(leaf.AuthorityKeyId) + "." + b64u(serial)
+}
+
+// ariWindow is the CA's suggested renewal window for one certificate.
+type ariWindow struct {
+	Start, End time.Time
+	Explain    string
+	// renewAt is a point picked uniformly inside the window (RFC 9773 §4.2),
+	// kept for as long as the window does not change.
+	renewAt   time.Time
+	nextCheck time.Time
+}
+
+// renewalInfo asks the CA when to renew (unauthenticated GET, RFC 9773 §4.2).
+// ok is false if the server has no ARI or the request failed.
+func (a *acmeClient) renewalInfo(ctx context.Context, leaf *x509.Certificate) (w ariWindow, ok bool) {
+	if err := a.loadDirectory(ctx); err != nil || a.dir.RenewalInfo == "" {
+		return w, false
+	}
+	id := ariCertID(leaf)
+	if id == "" {
+		return w, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(a.dir.RenewalInfo, "/")+"/"+id, nil)
+	if err != nil {
+		return w, false
+	}
+	req.Header.Set("User-Agent", appName+"/"+version)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		a.log.Debugf("acme: renewalInfo: %v", err)
+		return w, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		a.log.Debugf("acme: renewalInfo: HTTP %d", resp.StatusCode)
+		return w, false
+	}
+	var body struct {
+		SuggestedWindow struct {
+			Start time.Time `json:"start"`
+			End   time.Time `json:"end"`
+		} `json:"suggestedWindow"`
+		ExplanationURL string `json:"explanationURL"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+		return w, false
+	}
+	if body.SuggestedWindow.Start.IsZero() || body.SuggestedWindow.End.Before(body.SuggestedWindow.Start) {
+		return w, false
+	}
+	w.Start, w.End, w.Explain = body.SuggestedWindow.Start, body.SuggestedWindow.End, body.ExplanationURL
+	w.nextCheck = time.Now().Add(acmeRetryAfter(resp, 6*time.Hour, time.Minute, 24*time.Hour))
+	return w, true
+}
+
+// renewFallback is when to renew without ARI: renew_before_days before
+// expiry, but never later than a third of the lifetime before it (Let's
+// Encrypt's advice for 45-day and 6-day certificates).
+func renewFallback(leaf *x509.Certificate, renewDays int) time.Time {
+	life := leaf.NotAfter.Sub(leaf.NotBefore)
+	before := time.Duration(renewDays) * 24 * time.Hour
+	if renewDays <= 0 || before > life/3 {
+		before = life / 3
+	}
+	return leaf.NotAfter.Add(-before)
+}
+
+// renewTime decides when the certificate should be renewed: from the CA's
+// ARI window when available, otherwise from renewFallback.
+func (cm *certManager) renewTime(ctx context.Context, domain string, leaf *x509.Certificate) (time.Time, string) {
+	id := ariCertID(leaf)
+	cm.mu.Lock()
+	prev, have := cm.ari[id]
+	cm.mu.Unlock()
+	now := time.Now()
+	if have && now.Before(prev.nextCheck) {
+		return prev.renewAt, "ARI"
+	}
+	w, ok := cm.acme.renewalInfo(ctx, leaf)
+	if !ok {
+		if have {
+			return prev.renewAt, "ARI (cached)"
+		}
+		return renewFallback(leaf, cm.renewDays), "fallback"
+	}
+	if have && prev.Start.Equal(w.Start) && prev.End.Equal(w.End) {
+		w.renewAt = prev.renewAt
+	} else {
+		span := w.End.Sub(w.Start)
+		w.renewAt = w.Start
+		if span > 0 {
+			var b [8]byte
+			rand.Read(b[:])
+			w.renewAt = w.Start.Add(time.Duration(binary.BigEndian.Uint64(b[:]) % uint64(span)))
+		}
+		if w.Explain != "" && w.End.Before(renewFallback(leaf, cm.renewDays)) {
+			cm.log.Warnf("acme: %s: the CA asks for early renewal: %s", domain, w.Explain)
+		}
+	}
+	cm.mu.Lock()
+	for k, v := range cm.ari { // forget windows of certificates long gone
+		if now.Sub(v.End) > 30*24*time.Hour {
+			delete(cm.ari, k)
+		}
+	}
+	cm.ari[id] = w
+	cm.mu.Unlock()
+	return w.renewAt, "ARI"
+}
+
 // ensureACME loads the certificate from disk or issues a new one if needed.
-func (cm *certManager) ensureACME(domain string) {
+// A still-valid certificate keeps being served while its renewal is attempted.
+func (cm *certManager) ensureACME(ctx context.Context, domain string) {
 	if cm.acme == nil {
 		return
 	}
 	safe := strings.ReplaceAll(domain, "*", "_wildcard")
 	crtPath := filepath.Join(cm.dir, "acme", safe+".crt")
 	keyPath := filepath.Join(cm.dir, "acme", safe+".key")
+	replaces := ""
 	if fileExists(crtPath) && fileExists(keyPath) {
-		if c, err := tls.LoadX509KeyPair(crtPath, keyPath); err == nil {
-			if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
-				c.Leaf = leaf
-				if time.Now().Before(leaf.NotAfter.AddDate(0, 0, -cm.renewDays)) {
-					cm.store(domain, &c)
+		if c, err := tls.LoadX509KeyPair(crtPath, keyPath); err == nil && c.Leaf != nil {
+			if time.Now().Before(c.Leaf.NotAfter) {
+				cm.store(domain, &c)
+				at, how := cm.renewTime(ctx, domain, c.Leaf)
+				if time.Now().Before(at) {
+					cm.log.Debugf("acme: %s: renewal due %s (%s)", domain, at.Format(time.RFC3339), how)
 					return
 				}
+				cm.log.Infof("acme: %s: renewing (%s, expires %s)", domain, how, c.Leaf.NotAfter.Format(time.RFC3339))
 			}
+			replaces = ariCertID(c.Leaf)
 		}
 	}
 	cm.log.Infof("acme: requesting certificate for %s", domain)
-	c, err := cm.acme.obtain([]string{domain})
+	c, err := cm.acme.obtain(ctx, []string{domain}, replaces)
 	if err != nil {
 		cm.log.Errorf("acme: %s: %v", domain, err)
 		return
 	}
 	cm.store(domain, c)
 }
+
+// acmeCheckInterval is how often certificates are re-checked. Let's Encrypt
+// asks ARI clients to check at least twice a day; with 6-day certificates a
+// fallback decision also needs to be re-made more often than every 12 hours.
+const acmeCheckInterval = 6 * time.Hour
 
 func (cm *certManager) startRenewal(ctx context.Context, domains []string) {
 	if cm.acme == nil {
@@ -2568,16 +3158,14 @@ func (cm *certManager) startRenewal(ctx context.Context, domains []string) {
 	go func() {
 		run := func() {
 			for _, d := range domains {
-				select {
-				case <-ctx.Done():
+				if ctx.Err() != nil {
 					return
-				default:
 				}
-				cm.ensureACME(d)
+				cm.ensureACME(ctx, d)
 			}
 		}
 		run()
-		t := time.NewTicker(12 * time.Hour)
+		t := time.NewTicker(acmeCheckInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -2592,7 +3180,7 @@ func (cm *certManager) startRenewal(ctx context.Context, domains []string) {
 
 func isPublicDomain(h string) bool {
 	h = strings.TrimPrefix(h, "*.")
-	if h == "" || h == "localhost" || net.ParseIP(h) != nil {
+	if h == "" || h == "localhost" || parseAddr(h).IsValid() {
 		return false
 	}
 	if !strings.Contains(h, ".") {
@@ -2606,17 +3194,13 @@ func isPublicDomain(h string) bool {
 	return true
 }
 
+// tlsMinVersion maps tls.min_version to a protocol version. TLS 1.0 and 1.1
+// are deprecated (RFC 8996) and no longer offered: "1.0" and "1.1" mean 1.2.
 func tlsMinVersion(s string) uint16 {
-	switch s {
-	case "1.3":
+	if s == "1.3" {
 		return tls.VersionTLS13
-	case "1.0":
-		return tls.VersionTLS10
-	case "1.1":
-		return tls.VersionTLS11
-	default:
-		return tls.VersionTLS12
 	}
+	return tls.VersionTLS12
 }
 
 // ============================================================================
@@ -2636,14 +3220,14 @@ const (
 )
 
 func parseFCGIAddr(addr string) (string, string) {
-	if strings.HasPrefix(addr, "unix:") {
-		return "unix", strings.TrimPrefix(addr, "unix:")
+	if after, ok := strings.CutPrefix(addr, "unix:"); ok {
+		return "unix", after
 	}
 	if strings.HasPrefix(addr, "/") {
 		return "unix", addr
 	}
-	if strings.HasPrefix(addr, "tcp://") {
-		return "tcp", strings.TrimPrefix(addr, "tcp://")
+	if after, ok := strings.CutPrefix(addr, "tcp://"); ok {
+		return "tcp", after
 	}
 	return "tcp", addr
 }
@@ -2669,10 +3253,7 @@ func writeFCGIRecord(w io.Writer, recType byte, reqID uint16, content []byte) er
 
 func writeFCGIStream(w io.Writer, recType byte, reqID uint16, data []byte) error {
 	for len(data) > 0 {
-		n := len(data)
-		if n > fcgiMaxContent {
-			n = fcgiMaxContent
-		}
+		n := min(len(data), fcgiMaxContent)
 		if err := writeFCGIRecord(w, recType, reqID, data[:n]); err != nil {
 			return err
 		}
@@ -2696,7 +3277,7 @@ func encodeFCGIParams(params map[string]string) []byte {
 	for k := range params {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, k := range keys {
 		v := params[k]
 		putLen(len(k))
@@ -2734,6 +3315,10 @@ func writeFCGIRequest(conn net.Conn, reqID uint16, params map[string]string, bod
 				break
 			}
 			if err != nil {
+				// Body could not be read (e.g. over limits.max_body_bytes_mb).
+				// PHP-FPM answers only after the whole stdin, so without closing
+				// the connection the response reader would wait for the timeout.
+				_ = conn.Close()
 				return err
 			}
 		}
@@ -2802,8 +3387,8 @@ func fcgiParamsFor(r *http.Request, scriptFile, scriptName, pathInfo, docRoot st
 	if err != nil {
 		host, port = r.RemoteAddr, ""
 	}
-	if ip := clientIP(r); ip != nil {
-		if peer := net.ParseIP(host); peer == nil || !peer.Equal(ip) {
+	if ip := clientIP(r); ip.IsValid() {
+		if peer := parseAddr(host); peer != ip {
 			host, port = ip.String(), "" // the client's port is not known
 		}
 	}
@@ -2861,9 +3446,10 @@ func fcgiParamsFor(r *http.Request, scriptFile, scriptName, pathInfo, docRoot st
 		}
 		p[key] = strings.Join(vs, ", ")
 	}
-	for k, v := range extra {
-		p[k] = v
-	}
+	// Go moves the Host header into r.Host, so the loop above never sees it;
+	// WordPress, Laravel and Symfony read HTTP_HOST first.
+	p["HTTP_HOST"] = r.Host
+	maps.Copy(p, extra)
 	return p
 }
 
@@ -3044,9 +3630,9 @@ type upstream struct {
 	raw      string
 	url      *url.URL
 	healthy  int32 // 1 = healthy
-	fails    int32
-	rises    int32
-	inflight int64
+	fails    atomic.Int32
+	rises    atomic.Int32
+	inflight atomic.Int64
 	proxy    *httputil.ReverseProxy
 }
 
@@ -3055,7 +3641,7 @@ func (u *upstream) isHealthy() bool { return atomic.LoadInt32(&u.healthy) == 1 }
 type upstreamPool struct {
 	name  string
 	ups   []*upstream
-	rr    uint64
+	rr    atomic.Uint64
 	mode  string
 	check HealthConfig
 	// transport is shared by the proxy and the health checks, so both see
@@ -3075,8 +3661,7 @@ const (
 )
 
 type proxyAttempt struct {
-	err   error
-	wrote bool
+	err error
 }
 
 // rewriteProxyPath maps the request path onto the upstream. strip_prefix is
@@ -3217,7 +3802,7 @@ func (p *upstreamPool) pick(r *http.Request, skip map[string]bool) *upstream {
 	case "leastconn":
 		best := healthy[0]
 		for _, u := range healthy[1:] {
-			if atomic.LoadInt64(&u.inflight) < atomic.LoadInt64(&best.inflight) {
+			if u.inflight.Load() < best.inflight.Load() {
 				best = u
 			}
 		}
@@ -3225,7 +3810,7 @@ func (p *upstreamPool) pick(r *http.Request, skip map[string]bool) *upstream {
 	case "iphash":
 		ip := clientIP(r)
 		key := "-"
-		if ip != nil {
+		if ip.IsValid() {
 			key = ip.String()
 		}
 		sum := sha256.Sum256([]byte(key))
@@ -3235,7 +3820,7 @@ func (p *upstreamPool) pick(r *http.Request, skip map[string]bool) *upstream {
 		}
 		return healthy[idx]
 	default:
-		n := atomic.AddUint64(&p.rr, 1)
+		n := p.rr.Add(1)
 		return healthy[int(n%uint64(len(healthy)))]
 	}
 }
@@ -3280,18 +3865,18 @@ func (p *upstreamPool) startHealthChecks(ctx context.Context, m *Metrics, lg *Lo
 					resp.Body.Close()
 				}
 				if ok {
-					atomic.StoreInt32(&up.fails, 0)
+					up.fails.Store(0)
 					if !up.isHealthy() {
-						if atomic.AddInt32(&up.rises, 1) >= int32(p.check.RiseAfter) {
+						if up.rises.Add(1) >= int32(p.check.RiseAfter) {
 							atomic.StoreInt32(&up.healthy, 1)
-							atomic.StoreInt32(&up.rises, 0)
+							up.rises.Store(0)
 							lg.Infof("upstream %s (%s) is available again", up.raw, p.name)
 						}
 					}
 				} else {
-					atomic.StoreInt32(&up.rises, 0)
+					up.rises.Store(0)
 					if up.isHealthy() {
-						if atomic.AddInt32(&up.fails, 1) >= int32(p.check.FailAfter) {
+						if up.fails.Add(1) >= int32(p.check.FailAfter) {
 							atomic.StoreInt32(&up.healthy, 0)
 							lg.Warnf("upstream %s (%s) marked unavailable: %v", up.raw, p.name, err)
 						}
@@ -3462,12 +4047,11 @@ type runtimeSite struct {
 	handler       http.Handler
 	pool          *upstreamPool
 	limiter       *rateLimiter
-	allow, deny   []*net.IPNet
+	allow, deny   []netip.Prefix
 	authPaths     []string
 	compressTypes map[string]bool
 	gzPool        *sync.Pool
 	maintenance   int32
-	disabled      int32
 }
 
 type wildcardEntry struct {
@@ -3481,7 +4065,7 @@ type runtimeState struct {
 	exact    map[string]*runtimeSite
 	wildcard []wildcardEntry
 	fallback *runtimeSite
-	trusted  []*net.IPNet
+	trusted  []netip.Prefix
 	maxBody  int64
 	cancel   context.CancelFunc
 	// manual: certificates from tls.cert_file/key_file by host, installed
@@ -3502,6 +4086,15 @@ func (s *runtimeState) match(host string) *runtimeSite {
 }
 
 func (s *Server) buildRuntime(cfg *Config, parent context.Context) (*runtimeState, error) {
+	if weak := weakPasswordHashes(cfg); len(weak) > 0 && s.log != nil {
+		s.log.Warnf("basic auth: password hashes with fewer than %d PBKDF2 iterations: %s — regenerate them with \"webhost hash\"",
+			pbkdf2Iterations, strings.Join(weak, ", "))
+	}
+	for _, sc := range cfg.Sites {
+		if sc != nil && (sc.TLS.MinVersion == "1.0" || sc.TLS.MinVersion == "1.1") && s.log != nil {
+			s.log.Warnf("site %s: tls.min_version %q is no longer supported (RFC 8996), using \"1.2\"", sc.Name, sc.TLS.MinVersion)
+		}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	st := &runtimeState{
 		cfg:     cfg,
@@ -3535,7 +4128,7 @@ func (s *Server) buildRuntime(cfg *Config, parent context.Context) (*runtimeStat
 			rs.compressTypes[strings.ToLower(strings.TrimSpace(t))] = true
 		}
 		level := sc.Compress.Level
-		rs.gzPool = &sync.Pool{New: func() interface{} {
+		rs.gzPool = &sync.Pool{New: func() any {
 			zw, err := gzip.NewWriterLevel(io.Discard, level)
 			if err != nil {
 				zw = gzip.NewWriter(io.Discard)
@@ -3614,8 +4207,8 @@ func (s *Server) buildRuntime(cfg *Config, parent context.Context) (*runtimeStat
 	}
 	// The most specific wildcard wins ("*.a.example.com" before
 	// "*.example.com"), not whichever comes first in the config.
-	sort.SliceStable(st.wildcard, func(i, j int) bool {
-		return len(st.wildcard[i].suffix) > len(st.wildcard[j].suffix)
+	slices.SortStableFunc(st.wildcard, func(a, b wildcardEntry) int {
+		return cmp.Compare(len(b.suffix), len(a.suffix))
 	})
 	return st, nil
 }
@@ -3663,10 +4256,18 @@ func (rs *runtimeSite) withRateLimit(next http.Handler) http.Handler {
 }
 
 func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
-	if len(rs.allow) == 0 && len(rs.deny) == 0 {
+	// Fail closed: an allow list that was written but parsed to nothing (every
+	// entry invalid, possible only if the site was built without validation)
+	// must not turn into "allow everyone".
+	allowBroken := len(rs.cfg.ACL.Allow) > 0 && len(rs.allow) == 0
+	if len(rs.allow) == 0 && len(rs.deny) == 0 && !allowBroken {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowBroken {
+			rs.serveError(w, r, http.StatusForbidden, "Access denied")
+			return
+		}
 		ip := clientIP(r)
 		if ipInAny(ip, rs.deny) {
 			rs.serveError(w, r, http.StatusForbidden, "Access denied")
@@ -3682,19 +4283,45 @@ func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
 
 func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 	a := rs.cfg.Auth
-	if !a.Enabled || len(a.Users) == 0 {
+	if !a.Enabled {
 		return next
+	}
+	if len(a.Users) == 0 {
+		// Fail closed: auth is on but no user can log in. Such a config is
+		// refused by normalize; if a site is built without it, deny everyone
+		// instead of letting everyone in.
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q, charset=\"UTF-8\"", a.Realm))
+			rs.serveError(w, r, http.StatusUnauthorized, "Authorization required")
+		})
 	}
 	split := ""
 	if rs.cfg.Type == "fastcgi" {
 		split = strings.ToLower(rs.cfg.FastCGI.SplitPath)
 	}
+	// With partial protection the path may be read differently from
+	// path.Clean: a proxy upstream (Java drops ";params", IIS treats "\" as
+	// "/"), and on Windows the file system treats "\" as a separator too, so
+	// "/\\admin/x" reached a protected "admin" folder of a static site.
+	pathCheck := len(rs.authPaths) > 0
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		protected := len(rs.authPaths) == 0
 		// Compare the cleaned path in lower case: otherwise "/./admin",
 		// "//admin" or "/ADMIN" (on a case-insensitive file system) bypass the protection.
 		cleanPath := strings.ToLower(path.Clean("/" + r.URL.Path))
-		for _, candidate := range authCandidatePaths(cleanPath, split) {
+		candidates := authCandidatePaths(cleanPath, split)
+		if pathCheck {
+			if hasEncodedPathSeparator(r.URL.Path) {
+				rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
+				return
+			}
+			candidates = append(candidates, upstreamAuthPath(r.URL.Path))
+			// Windows also ignores trailing dots and spaces in a path segment
+			// ("/admin." and "/admin " open "admin"), so match that form too.
+			candidates = append(candidates, windowsAuthPath(r.URL.Path))
+		}
+		for _, candidate := range candidates {
 			for _, p := range rs.authPaths {
 				lp := strings.ToLower(p)
 				if strings.HasPrefix(candidate, lp) || strings.HasPrefix(candidate+"/", lp) {
@@ -3710,6 +4337,11 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Responses of protected paths must not be stored by shared caches
+		// (CDN, caching proxy): static files otherwise carry
+		// "Cache-Control: public". The wrapper also overrides whatever the
+		// handler, the upstream or a custom header sets later.
+		w = &privateCacheWriter{ResponseWriter: w}
 		user, pass, ok := r.BasicAuth()
 		if ok {
 			hash, found := a.Users[user]
@@ -3724,6 +4356,93 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q, charset=\"UTF-8\"", a.Realm))
 		rs.serveError(w, r, http.StatusUnauthorized, "Authorization required")
 	})
+}
+
+// privateCacheWriter forces "Cache-Control: private, no-store" and
+// "Vary: Authorization" on responses to authenticated requests.
+type privateCacheWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (p *privateCacheWriter) fix() {
+	if p.wrote {
+		return
+	}
+	p.wrote = true
+	h := p.Header()
+	h.Set("Cache-Control", "private, no-store")
+	h.Del("Expires") // an expiry date would let a cache keep the response anyway
+	h.Add("Vary", "Authorization")
+}
+
+func (p *privateCacheWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		p.ResponseWriter.WriteHeader(code)
+		return
+	}
+	p.fix()
+	p.ResponseWriter.WriteHeader(code)
+}
+
+func (p *privateCacheWriter) Write(b []byte) (int, error) {
+	p.fix()
+	return p.ResponseWriter.Write(b)
+}
+
+func (p *privateCacheWriter) Flush() {
+	p.fix()
+	if f, ok := p.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	} else {
+		_ = http.NewResponseController(p.ResponseWriter).Flush()
+	}
+}
+
+func (p *privateCacheWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(p.ResponseWriter).Hijack()
+}
+
+func (p *privateCacheWriter) Unwrap() http.ResponseWriter { return p.ResponseWriter }
+
+// windowsAuthPath is the path as the Windows file system resolves it: "\\" is
+// a separator and trailing dots and spaces of a segment are ignored.
+func windowsAuthPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if t := strings.TrimRight(seg, ". "); t != "" {
+			segs[i] = t
+		}
+	}
+	return strings.ToLower(path.Clean("/" + strings.Join(segs, "/")))
+}
+
+// upstreamAuthPath is the path as common upstream servers resolve it, for
+// matching auth.paths on proxy sites: Java servers (Tomcat, Jetty, Spring)
+// drop ";params" from every segment, so "/static/..;/admin" is "/admin" to
+// them, and IIS and some Node/Python stacks treat "\" as "/". path.Clean
+// alone sees neither and let such requests past the protected prefix.
+func upstreamAuthPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		segs[i], _, _ = strings.Cut(seg, ";")
+	}
+	return strings.ToLower(path.Clean("/" + strings.Join(segs, "/")))
+}
+
+// hasEncodedPathSeparator reports a decoded path that still holds an encoded
+// ".", "/" or "\" (sent double-encoded, e.g. "%252e%252e"): an upstream that
+// decodes once more would see a different path from the one auth checked.
+func hasEncodedPathSeparator(p string) bool {
+	lp := strings.ToLower(p)
+	for _, enc := range []string{"%2e", "%2f", "%5c"} {
+		if strings.Contains(lp, enc) {
+			return true
+		}
+	}
+	return false
 }
 
 // authCandidatePaths lists the paths auth.paths must be matched against. On a
@@ -3747,7 +4466,7 @@ func authCandidatePaths(cleanPath, split string) []string {
 }
 
 // basicAuthCache remembers recent successful basic-auth checks: without it
-// every request (each asset of a page) costs a 210k-iteration PBKDF2. It also
+// every request (each asset of a page) costs a 600k-iteration PBKDF2. It also
 // bounds how many PBKDF2 computations run at once, so a flood of wrong
 // passwords queues up instead of occupying every core.
 type basicAuthCache struct {
@@ -3763,10 +4482,7 @@ const (
 )
 
 var basicAuthVerifier = sync.OnceValue(func() *basicAuthCache {
-	n := runtime.NumCPU() / 2
-	if n < 1 {
-		n = 1
-	}
+	n := max(runtime.NumCPU()/2, 1)
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	return &basicAuthCache{key: key, entries: map[[sha256.Size]byte]time.Time{}, sem: make(chan struct{}, n)}
@@ -3923,7 +4639,7 @@ func (rs *runtimeSite) withCompression(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") ||
+		if !acceptsEncoding(r.Header.Get("Accept-Encoding"), "gzip") ||
 			r.Header.Get("Range") != "" ||
 			strings.EqualFold(r.Header.Get("Connection"), "Upgrade") ||
 			r.Header.Get("Upgrade") != "" {
@@ -3966,7 +4682,7 @@ func (rs *runtimeSite) serveRedirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func hasDotSegment(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if len(seg) > 1 && seg[0] == '.' {
 			return true
 		}
@@ -4163,12 +4879,12 @@ func (rs *runtimeSite) serveFile(w http.ResponseWriter, r *http.Request, full st
 		h.Set("ETag", etagFor(st))
 	}
 
-	// Precompressed variants (.br/.gz) if the client accepts them.
+	// Precompressed variants (.br/.zst/.gz) if the client accepts them.
 	if rs.cfg.Compress != nil && rs.cfg.Compress.Precompressed && r.Header.Get("Range") == "" {
-		ae := strings.ToLower(r.Header.Get("Accept-Encoding"))
+		ae := r.Header.Get("Accept-Encoding")
 		type variant struct{ suffix, encoding string }
-		for _, v := range []variant{{".br", "br"}, {".gz", "gzip"}} {
-			if !strings.Contains(ae, v.encoding) {
+		for _, v := range []variant{{".br", "br"}, {".zst", "zstd"}, {".gz", "gzip"}} {
+			if !acceptsEncoding(ae, v.encoding) {
 				continue
 			}
 			cand, cerr := resolveUnderRoot(filepath.Dir(full), filepath.Base(full)+v.suffix)
@@ -4182,13 +4898,13 @@ func (rs *runtimeSite) serveFile(w http.ResponseWriter, r *http.Request, full st
 			if ctype := mime.TypeByExtension(filepath.Ext(full)); ctype != "" {
 				h.Set("Content-Type", ctype)
 			}
+			f, err := rs.openInRoot(cand, cst)
+			if err != nil {
+				continue
+			}
 			h.Set("Content-Encoding", v.encoding)
 			h.Add("Vary", "Accept-Encoding")
 			h.Set("ETag", etagFor(cst))
-			f, err := os.Open(cand)
-			if err != nil {
-				break
-			}
 			defer f.Close()
 			http.ServeContent(w, r, "", cst.ModTime(), f)
 			return
@@ -4199,7 +4915,7 @@ func (rs *runtimeSite) serveFile(w http.ResponseWriter, r *http.Request, full st
 		rs.serveError(w, r, http.StatusForbidden, "Access denied")
 		return
 	}
-	f, err := os.Open(full)
+	f, err := rs.openInRoot(full, st)
 	if err != nil {
 		rs.serveError(w, r, http.StatusNotFound, "File unavailable")
 		return
@@ -4208,17 +4924,48 @@ func (rs *runtimeSite) serveFile(w http.ResponseWriter, r *http.Request, full st
 	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 }
 
+// openInRoot opens a file that the path checks above approved, through
+// os.Root (Go 1.24+): the open itself cannot leave the site root, even if a
+// directory on the way is swapped for a symlink after the checks (the old
+// os.Open had that race). The opened file must still be the one that was
+// checked (os.SameFile), and a regular file.
+func (rs *runtimeSite) openInRoot(full string, checked os.FileInfo) (*os.File, error) {
+	base := mustEvalRoot(rs.root)
+	rel, err := filepath.Rel(base, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, errors.New("path outside the site root")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close() // an opened file stays valid after its Root is closed
+	f, err := root.OpenFile(rel, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || (checked != nil && !os.SameFile(st, checked)) {
+		f.Close()
+		return nil, errors.New("file changed while being opened")
+	}
+	return f, nil
+}
+
 func (rs *runtimeSite) serveListing(w http.ResponseWriter, r *http.Request, dir, upath string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		rs.serveError(w, r, http.StatusForbidden, "Directory unavailable")
 		return
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir() != entries[j].IsDir() {
-			return entries[i].IsDir()
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		if a.IsDir() != b.IsDir() {
+			if a.IsDir() {
+				return -1
+			}
+			return 1
 		}
-		return entries[i].Name() < entries[j].Name()
+		return strings.Compare(a.Name(), b.Name())
 	})
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"+
@@ -4300,11 +5047,37 @@ func (rs *runtimeSite) serveError(w http.ResponseWriter, r *http.Request, code i
 
 // --- proxy ---
 
+// acceptsEncoding reports whether an Accept-Encoding header allows enc,
+// honouring q-values ("gzip;q=0" refuses gzip) and "*" (RFC 9110 §12.5.3).
+func acceptsEncoding(header, enc string) bool {
+	star := false
+	for part := range strings.SplitSeq(header, ",") {
+		name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		name = strings.ToLower(strings.TrimSpace(name))
+		q := 1.0
+		for p := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+					q = f
+				}
+			}
+		}
+		switch name {
+		case enc:
+			return q > 0
+		case "*":
+			star = q > 0
+		}
+	}
+	return star
+}
+
 // unwrapRespWriter finds the accounting respWriter in the wrapper chain
 // (gzip, http.maxBytesWriter and others). The depth limit guards against
 // a wrapper that returns itself.
 func unwrapRespWriter(w http.ResponseWriter) *respWriter {
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		if rw, ok := w.(*respWriter); ok {
 			return rw
 		}
@@ -4326,10 +5099,7 @@ func (rs *runtimeSite) serveProxy(w http.ResponseWriter, r *http.Request) {
 		rs.serveError(w, r, http.StatusBadGateway, "No available backends")
 		return
 	}
-	attempts := rs.cfg.ProxyConfig.Retries + 1
-	if attempts < 1 {
-		attempts = 1
-	}
+	attempts := max(rs.cfg.ProxyConfig.Retries+1, 1)
 
 	// Buffer a small body to be able to repeat the request.
 	var bodyBytes []byte
@@ -4354,7 +5124,7 @@ func (rs *runtimeSite) serveProxy(w http.ResponseWriter, r *http.Request) {
 
 	skip := map[string]bool{}
 	var lastErr error
-	for i := 0; i < attempts; i++ {
+	for range attempts {
 		up := rs.pool.pick(r, skip)
 		if up == nil {
 			break
@@ -4390,8 +5160,7 @@ func (rs *runtimeSite) serveProxy(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	var mbe *http.MaxBytesError
-	if errors.As(lastErr, &mbe) {
+	if _, ok := errors.AsType[*http.MaxBytesError](lastErr); ok {
 		rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
 		return
 	}
@@ -4406,8 +5175,8 @@ func (rs *runtimeSite) serveProxy(w http.ResponseWriter, r *http.Request) {
 // panic(http.ErrAbortHandler), so the decrement has to be deferred: inline it
 // was skipped and the counter grew with every aborted download.
 func proxyThrough(up *upstream, w http.ResponseWriter, r *http.Request) {
-	atomic.AddInt64(&up.inflight, 1)
-	defer atomic.AddInt64(&up.inflight, -1)
+	up.inflight.Add(1)
+	defer up.inflight.Add(-1)
 	up.proxy.ServeHTTP(w, r)
 }
 
@@ -4429,7 +5198,7 @@ func isDialError(err error) bool {
 func setForwardedHeaders(req *http.Request, orig *http.Request) {
 	ip := clientIP(orig) // resolved real IP from context (never raw spoofable headers)
 	ipStr := ""
-	if ip != nil {
+	if ip.IsValid() {
 		ipStr = ip.String()
 	}
 	req.Header = orig.Header.Clone()
@@ -4439,7 +5208,7 @@ func setForwardedHeaders(req *http.Request, orig *http.Request) {
 		if prior := forwardedForChain(orig.Header); prior != "" {
 			// prior only exists when TCP peer was trusted (untrusted headers stripped).
 			hop := ipStr
-			if peer := peerIPFromRemoteAddr(orig.RemoteAddr); peer != nil {
+			if peer := peerIPFromRemoteAddr(orig.RemoteAddr); peer.IsValid() {
 				hop = peer.String()
 			}
 			req.Header.Set("X-Forwarded-For", prior+", "+hop)
@@ -4522,8 +5291,7 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 		// 64 MiB body per request lets clients exhaust RAM.
 		body, n, err := spoolBody(r.Body, 1<<20)
 		if err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
 				return
 			}
@@ -4536,6 +5304,14 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 	params := fcgiParamsFor(r, scriptFile, scriptName, pathInfo, rs.root, cfg.Params, listen)
 	if err := serveFastCGI(w, r, cfg.Address, params, time.Duration(cfg.TimeoutSec)*time.Second); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			// The body went over limits.max_body_bytes_mb while it was sent to
+			// PHP-FPM: that is the client's fault, not a backend failure.
+			if !responseStarted(w) {
+				rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
+			}
+			return
+		}
 		rs.srv.log.Errorf("site %s: fastcgi: %v", rs.cfg.Name, err)
 		if !responseStarted(w) {
 			rs.serveError(w, r, http.StatusBadGateway, "Application handler error")
@@ -4543,11 +5319,37 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// staticExtAllowed applies fastcgi.static_extensions to a request path; an
-// empty list allows every extension.
+// fcgiRiskyStatic are files a FastCGI site does not serve as-is when
+// fastcgi.static_extensions is empty: backups, dumps, logs, editor leftovers
+// and configuration (wp-config.php.bak, dump.sql, composer.lock, .env, ...).
+var fcgiRiskyStatic = map[string]bool{
+	".bak": true, ".backup": true, ".old": true, ".orig": true, ".save": true, ".swp": true, ".swo": true,
+	".tmp": true, ".sql": true, ".sqlite": true, ".sqlite3": true, ".db": true, ".dump": true, ".log": true,
+	".ini": true, ".conf": true, ".cnf": true, ".env": true, ".lock": true, ".dist": true, ".phps": true,
+	".inc": true, ".yml": true, ".yaml": true, ".toml": true, ".sh": true, ".py": true, ".rb": true, ".pl": true,
+	// archives (site backups left in the web root), keys, PHP source under other extensions
+	".zip": true, ".tar": true, ".gz": true, ".tgz": true, ".bz2": true, ".xz": true, ".7z": true, ".rar": true,
+	".key": true, ".pem": true, ".p12": true, ".pfx": true, ".jks": true, ".kdbx": true,
+	".phtml": true, ".php3": true, ".php4": true, ".php5": true, ".php7": true, ".php8": true, ".phar": true, ".pht": true,
+}
+
+// fcgiRiskyNames are never served as static files by a FastCGI site, even when
+// their extension is in static_extensions (".json" is common there, and
+// auth.json holds Composer credentials).
+var fcgiRiskyNames = map[string]bool{
+	"auth.json": true, "composer.json": true, "composer.lock": true, "package.json": true,
+	"package-lock.json": true, "yarn.lock": true, "pnpm-lock.yaml": true,
+}
+
+// staticExtAllowed applies fastcgi.static_extensions to a request path. An
+// empty list allows every extension except fcgiRiskyStatic and names ending
+// in "~" (editor backups such as index.php~).
 func staticExtAllowed(exts []string, upath string) bool {
+	if fcgiRiskyNames[strings.ToLower(path.Base(upath))] {
+		return false
+	}
 	if len(exts) == 0 {
-		return true
+		return !strings.HasSuffix(upath, "~") && !fcgiRiskyStatic[strings.ToLower(path.Ext(upath))]
 	}
 	ext := strings.ToLower(path.Ext(upath))
 	if ext == "" {
@@ -4653,12 +5455,14 @@ type Server struct {
 	httpSrv  *http.Server
 	httpsSrv *http.Server
 	adminSrv *http.Server
+	// The public listeners, kept so that a reload can change their limits.
+	httpLn, httpsLn *limitedListener
 
 	startedAt time.Time
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closers   []io.Closer
-	reloads   int64
+	reloads   atomic.Int64
 
 	reloadMu sync.Mutex // SIGHUP and the Admin API must not reload at the same time
 	editMu   sync.Mutex // read-modify-write of config.json from the Admin API
@@ -4680,12 +5484,12 @@ func newServer(cfgPath string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	lg := newLogger(cfg.Log.Level, io.MultiWriter(os.Stdout, errW))
+	lg := newLoggerFormat(cfg.Log.Level, cfg.Log.SystemFormat, io.MultiWriter(os.Stdout, errW))
 	// Before anything asks rootPool (proxy transports, ACME): it is computed
 	// once, and imported roots set only in Run arrived too late.
 	extraRootsPath.Store(filepath.Join(cfg.DataDir, "certs", "roots.pem"))
 
-	certs, err := newCertManager(filepath.Join(cfg.DataDir, "certs"), lg)
+	certs, err := newCertManager(filepath.Join(cfg.DataDir, "certs"), lg, localCANames(cfg)...)
 	if err != nil {
 		return nil, err
 	}
@@ -4772,7 +5576,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	state := s.getState()
 	// Strip spoofable forwarding headers before handlers/proxy unless TCP peer is trusted.
 	peer := peerIPFromRemoteAddr(r.RemoteAddr)
-	if peer == nil || !ipInAny(peer, state.trusted) {
+	if !ipInAny(peer, state.trusted) {
 		stripUntrustedForwardingHeaders(r)
 	}
 	stripUnderscoreAliases(r)
@@ -4782,7 +5586,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := context.WithValue(r.Context(), ctxRequestID, reqID)
-	if ip := realIPFrom(r, state.trusted); ip != nil {
+	if ip := realIPFrom(r, state.trusted); ip.IsValid() {
 		ctx = context.WithValue(ctx, ctxRealIP, ip)
 	}
 	ctx = context.WithValue(ctx, ctxScheme, requestScheme(r, state.trusted))
@@ -4802,10 +5606,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rs != nil {
 		siteName = rs.cfg.Name
 	}
-	atomic.AddInt64(&s.metrics.inFlight, 1)
+	s.metrics.inFlight.Add(1)
 
 	defer func() {
-		atomic.AddInt64(&s.metrics.inFlight, -1)
+		s.metrics.inFlight.Add(-1)
 		rec := recover()
 		// http.ErrAbortHandler (client gone mid-response, raised by
 		// ReverseProxy) is re-raised for net/http, but only after the
@@ -4829,7 +5633,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			tlsInfo = tlsVersionName(r.TLS.Version)
 		}
 		ipStr := ""
-		if ip := clientIP(r); ip != nil {
+		if ip := clientIP(r); ip.IsValid() {
 			ipStr = ip.String()
 		}
 		s.access.log(&accessRecord{
@@ -4844,6 +5648,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if rs == nil {
 		http.Error(rw, "404 — no site configured for this domain", http.StatusNotFound)
+		return
+	}
+	// The TLS version was chosen from the SNI name, the site from Host. A
+	// client with another site's SNI (or none) would otherwise reach a
+	// "min_version": "1.3" site over TLS 1.2.
+	if r.TLS != nil && rs.cfg.TLS.MinVersion != "" && r.TLS.Version < tlsMinVersion(rs.cfg.TLS.MinVersion) {
+		http.Error(rw, "421 — this site requires a newer TLS version; connect with its own name (SNI)", http.StatusMisdirectedRequest)
 		return
 	}
 	rs.handler.ServeHTTP(rw, r)
@@ -4873,12 +5684,15 @@ func tlsVersionName(v uint16) string {
 // blindly. Rate-limit and ACL always use the resolved IP from request context.
 const maxForwardedChain = 20
 
-func peerIPFromRemoteAddr(remoteAddr string) net.IP {
+func peerIPFromRemoteAddr(remoteAddr string) netip.Addr {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().WithZone("").Unmap()
+	}
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	return net.ParseIP(host)
+	return parseAddr(host)
 }
 
 func stripUntrustedForwardingHeaders(r *http.Request) {
@@ -4892,6 +5706,12 @@ func stripUntrustedForwardingHeaders(r *http.Request) {
 	r.Header.Del("X-Forwarded-Proto")
 	r.Header.Del("X-Forwarded-Host")
 	r.Header.Del("X-Forwarded-Port")
+	// URL overrides: some backends (IIS URL Rewrite, older Symfony/Zend,
+	// some Spring setups) route by these instead of the request line, so
+	// "GET /" with "X-Original-URL: /admin" passed auth.paths.
+	r.Header.Del("X-Original-URL")
+	r.Header.Del("X-Rewrite-URL")
+	r.Header.Del("X-Original-URI")
 }
 
 // stripUnderscoreAliases drops headers such as "X-Forwarded_For" that many
@@ -4922,59 +5742,59 @@ func validRequestID(s string) bool {
 }
 
 // parseForwardedIP parses a single hop from XFF or Forwarded for= (optional
-// quotes, IPv6 brackets, and :port). Empty/invalid values yield nil.
-func parseForwardedIP(s string) net.IP {
+// quotes, IPv6 brackets, and :port). Empty/invalid values yield the zero Addr.
+func parseForwardedIP(s string) netip.Addr {
 	s = strings.TrimSpace(s)
 	if s == "" || strings.EqualFold(s, "unknown") {
-		return nil
+		return netip.Addr{}
 	}
 	if strings.HasPrefix(s, "_") { // RFC 7239 obfuscated identifier
-		return nil
+		return netip.Addr{}
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		s = s[1 : len(s)-1]
 	}
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil
+		return netip.Addr{}
 	}
 	if strings.HasPrefix(s, "[") {
 		if i := strings.Index(s, "]"); i > 0 {
 			host := s[1:i]
 			rest := s[i+1:]
 			if rest == "" {
-				return net.ParseIP(host)
+				return parseAddr(host)
 			}
 			if strings.HasPrefix(rest, ":") {
-				return net.ParseIP(host)
+				return parseAddr(host)
 			}
 		}
-		return nil
+		return netip.Addr{}
 	}
 	if host, _, err := net.SplitHostPort(s); err == nil {
-		return net.ParseIP(host)
+		return parseAddr(host)
 	}
-	return net.ParseIP(s)
+	return parseAddr(s)
 }
 
 // parseForwardedHeaderForIPs extracts for= addresses from RFC 7239 Forwarded
 // header values, left-to-right (same order as XFF). Invalid hops are omitted.
-func parseForwardedHeaderForIPs(values []string) []net.IP {
-	var out []net.IP
+func parseForwardedHeaderForIPs(values []string) []netip.Addr {
+	var out []netip.Addr
 	for _, hv := range values {
-		for _, elem := range strings.Split(hv, ",") {
+		for elem := range strings.SplitSeq(hv, ",") {
 			elem = strings.TrimSpace(elem)
 			if elem == "" {
 				continue
 			}
-			for _, part := range strings.Split(elem, ";") {
+			for part := range strings.SplitSeq(elem, ";") {
 				part = strings.TrimSpace(part)
 				low := strings.ToLower(part)
 				if !strings.HasPrefix(low, "for=") {
 					continue
 				}
 				raw := strings.TrimSpace(part[len("for="):])
-				if ip := parseForwardedIP(raw); ip != nil {
+				if ip := parseForwardedIP(raw); ip.IsValid() {
 					out = append(out, ip)
 				}
 				break
@@ -4984,7 +5804,7 @@ func parseForwardedHeaderForIPs(values []string) []net.IP {
 	return out
 }
 
-func capForwardedChain(ips []net.IP) []net.IP {
+func capForwardedChain(ips []netip.Addr) []netip.Addr {
 	if len(ips) <= maxForwardedChain {
 		return ips
 	}
@@ -4992,22 +5812,21 @@ func capForwardedChain(ips []net.IP) []net.IP {
 	return ips[len(ips)-maxForwardedChain:]
 }
 
-func firstUntrustedFromRight(ips []net.IP, trusted []*net.IPNet) net.IP {
-	for i := len(ips) - 1; i >= 0; i-- {
-		ip := ips[i]
-		if ip == nil {
+func firstUntrustedFromRight(ips []netip.Addr, trusted []netip.Prefix) netip.Addr {
+	for _, ip := range slices.Backward(ips) {
+		if !ip.IsValid() {
 			continue
 		}
 		if !ipInAny(ip, trusted) {
 			return ip
 		}
 	}
-	return nil
+	return netip.Addr{}
 }
 
-func realIPFrom(r *http.Request, trusted []*net.IPNet) net.IP {
+func realIPFrom(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	peer := peerIPFromRemoteAddr(r.RemoteAddr)
-	if peer == nil || !ipInAny(peer, trusted) {
+	if !ipInAny(peer, trusted) {
 		// Untrusted peer: never honor client-supplied forwarding headers.
 		return peer
 	}
@@ -5017,15 +5836,15 @@ func realIPFrom(r *http.Request, trusted []*net.IPNet) net.IP {
 	// reading only the first line would hand the choice of IP to the client.
 	if xff := forwardedForChain(r.Header); xff != "" {
 		raw := strings.Split(xff, ",")
-		ips := make([]net.IP, 0, len(raw))
+		ips := make([]netip.Addr, 0, len(raw))
 		for _, p := range raw {
-			if ip := parseForwardedIP(p); ip != nil {
+			if ip := parseForwardedIP(p); ip.IsValid() {
 				ips = append(ips, ip)
 			}
 			// empty/invalid hops are rejected (skipped), not trusted
 		}
 		ips = capForwardedChain(ips)
-		if ip := firstUntrustedFromRight(ips, trusted); ip != nil {
+		if ip := firstUntrustedFromRight(ips, trusted); ip.IsValid() {
 			return ip
 		}
 		// All remaining hops trusted — do not fall back to leftmost blindly.
@@ -5033,14 +5852,14 @@ func realIPFrom(r *http.Request, trusted []*net.IPNet) net.IP {
 	// RFC 7239 Forwarded: for=...
 	if vals := r.Header.Values("Forwarded"); len(vals) > 0 {
 		ips := capForwardedChain(parseForwardedHeaderForIPs(vals))
-		if ip := firstUntrustedFromRight(ips, trusted); ip != nil {
+		if ip := firstUntrustedFromRight(ips, trusted); ip.IsValid() {
 			return ip
 		}
 	}
 	// Single-hop X-Real-IP from a trusted peer only; ignore if invalid or trusted.
 	// With several lines the last one was set closest to us.
 	if vals := r.Header.Values("X-Real-IP"); len(vals) > 0 {
-		if ip := parseForwardedIP(vals[len(vals)-1]); ip != nil && !ipInAny(ip, trusted) {
+		if ip := parseForwardedIP(vals[len(vals)-1]); ip.IsValid() && !ipInAny(ip, trusted) {
 			return ip
 		}
 	}
@@ -5110,11 +5929,11 @@ func httpsRedirectURL(r *http.Request, httpsListen string) string {
 
 // requestScheme is "https" when r arrived over TLS, or when a trusted proxy
 // terminated TLS and says so in X-Forwarded-Proto; otherwise "http".
-func requestScheme(r *http.Request, trusted []*net.IPNet) string {
+func requestScheme(r *http.Request, trusted []netip.Prefix) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	if peer := peerIPFromRemoteAddr(r.RemoteAddr); peer != nil && ipInAny(peer, trusted) {
+	if peer := peerIPFromRemoteAddr(r.RemoteAddr); ipInAny(peer, trusted) {
 		v := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
 		if v == "https" || v == "http" {
 			return v
@@ -5144,7 +5963,7 @@ func (s *Server) tlsConfig() *tls.Config {
 	base := &tls.Config{
 		GetCertificate: s.certs.GetCertificate,
 		MinVersion:     tls.VersionTLS12,
-		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
+		NextProtos:     []string{"h2", "http/1.1"}, // tls-alpn-01 is not implemented, so no "acme-tls/1"
 	}
 	// tls.min_version is per site: choose it from the SNI name at handshake
 	// time (which also follows reloads). The single listener-wide minimum
@@ -5202,50 +6021,302 @@ func (s *Server) newHTTPServer(addr string, h http.Handler) *http.Server {
 		WriteTimeout:      time.Duration(c.WriteTimeoutSec) * time.Second,
 		IdleTimeout:       time.Duration(c.IdleTimeoutSec) * time.Second,
 		MaxHeaderBytes:    c.MaxHeaderBytes,
-		ErrorLog:          log.New(io.Discard, "", 0),
-		ConnState: func(_ net.Conn, state http.ConnState) {
+		// Server errors (TLS handshakes, malformed requests) go to the system
+		// log at debug level instead of being thrown away.
+		ErrorLog: s.log.StdLogger(slog.LevelDebug),
+		ConnState: func(c net.Conn, state http.ConnState) {
 			if state == http.StateNew {
-				atomic.AddInt64(&s.metrics.totalConns, 1)
+				s.metrics.totalConns.Add(1)
 			}
+			trackConnState(c, state)
 		},
 	}
 	return srv
 }
 
-func listenLimited(addr string, maxConns int) (net.Listener, error) {
+// connLimits are the per-listener connection limits (see LimitsConfig). They
+// can change on reload; the listener reads them for every new connection.
+type connLimits struct {
+	max       int            // all connections; <= 0 = unlimited
+	perIP     int            // per client: an IPv4 address or an IPv6 /v6Bits; <= 0 = unlimited
+	v6Bits    int            // IPv6 client prefix length; 0 = 64
+	perV6Net  int            // per wider IPv6 network (/v6NetBits); <= 0 = unlimited
+	v6NetBits int            // 0 = 48
+	writeIdle time.Duration  // per-write progress deadline; 0 = off
+	exempt    []netip.Prefix // trusted proxies: no per-client limit
+	overrides []connOverride // most specific first
+}
+
+// connOverride is one connection_limit_overrides entry; max -1 = no limit.
+type connOverride struct {
+	net netip.Prefix
+	max int
+}
+
+// connCheck is one limit a new connection must fit under: the client key
+// (and, for IPv6, the wider network key) with its maximum.
+type connCheck struct {
+	key netip.Prefix
+	max int
+}
+
+func connLimitsFrom(c LimitsConfig, trusted []string) connLimits {
+	l := connLimits{
+		max: c.MaxConnections, perIP: c.MaxConnectionsPerIP,
+		v6Bits: c.ConnIPv6Prefix, perV6Net: c.MaxConnectionsPerIPv6Net, v6NetBits: c.ConnIPv6NetPrefix,
+		exempt: parseCIDRs(trusted),
+	}
+	for _, o := range c.ConnectionLimitOverrides {
+		if ps := parseCIDRs([]string{o.CIDR}); len(ps) == 1 {
+			l.overrides = append(l.overrides, connOverride{net: ps[0], max: o.Max})
+		}
+	}
+	// Most specific first: an office /32 inside a provider /16 wins.
+	slices.SortStableFunc(l.overrides, func(a, b connOverride) int { return cmp.Compare(b.net.Bits(), a.net.Bits()) })
+	// With write_timeout_sec set, http.Server manages the write deadline
+	// itself (one limit per response); a per-write deadline would extend it.
+	if c.WriteIdleTimeoutSec > 0 && c.WriteTimeoutSec <= 0 {
+		l.writeIdle = time.Duration(c.WriteIdleTimeoutSec) * time.Second
+	}
+	return l
+}
+
+// checksFor returns the per-client limits that apply to ip (none for an
+// exempt address). The global limit is checked separately.
+func (l *connLimits) checksFor(ip netip.Addr) []connCheck {
+	if !ip.IsValid() || ipInAny(ip, l.exempt) {
+		return nil
+	}
+	perIP, perNet := l.perIP, l.perV6Net
+	for _, o := range l.overrides {
+		if o.net.Contains(ip) {
+			if o.max < 0 {
+				return nil
+			}
+			perIP = o.max
+			if perNet > 0 {
+				perNet = max(perNet, o.max)
+			}
+			break
+		}
+	}
+	var out []connCheck
+	if ip.Is4() {
+		if perIP > 0 {
+			out = append(out, connCheck{netip.PrefixFrom(ip, 32), perIP})
+		}
+		return out
+	}
+	bits, netBits := l.v6Bits, l.v6NetBits
+	if bits <= 0 {
+		bits = 64
+	}
+	if netBits <= 0 {
+		netBits = 48
+	}
+	if perIP > 0 {
+		p, _ := ip.Prefix(bits)
+		out = append(out, connCheck{p, perIP})
+	}
+	if perNet > 0 && netBits < bits {
+		p, _ := ip.Prefix(netBits)
+		out = append(out, connCheck{p, perNet})
+	}
+	return out
+}
+
+func listenLimited(addr string, lim connLimits) (*limitedListener, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	if maxConns > 0 {
-		return &limitedListener{Listener: ln, sem: make(chan struct{}, maxConns)}, nil
-	}
-	return ln, nil
+	return newLimitedListener(ln, lim), nil
 }
 
+func newLimitedListener(ln net.Listener, lim connLimits) *limitedListener {
+	l := &limitedListener{Listener: ln, groups: map[netip.Prefix]map[*limitedConn]struct{}{}}
+	l.lim.Store(&lim)
+	return l
+}
+
+// connEvictMinIdle: an idle keep-alive connection is closed in favour of a
+// new one from the same client only after it has been idle this long, so a
+// request that is just arriving on it is unlikely to be cut off.
+const connEvictMinIdle = time.Second
+
+// limitedListener enforces connection limits at Accept.
+//
+// A connection over a limit is closed at once instead of blocking Accept: a
+// blocked Accept left every new client waiting in the kernel backlog. Before
+// refusing a client that is at its per-client limit, the listener closes
+// that client's own longest-idle keep-alive connection: many people behind
+// one NAT address (an office, a mobile carrier) mostly hold idle connections,
+// and they should not lock each other out. A connection busy with a request,
+// a WebSocket or a download is never closed for this.
 type limitedListener struct {
 	net.Listener
-	sem chan struct{}
+	lim      atomic.Pointer[connLimits]
+	mu       sync.Mutex
+	total    int
+	groups   map[netip.Prefix]map[*limitedConn]struct{}
+	rejected atomic.Int64
+	evicted  atomic.Int64
+	metrics  *Metrics // optional
 }
 
+// setLimits applies new limits to connections accepted from now on.
+func (l *limitedListener) setLimits(lim connLimits) { l.lim.Store(&lim) }
+
 func (l *limitedListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if lc := l.admit(c); lc != nil {
+			return lc, nil
+		}
+		_ = c.Close()
 	}
-	l.sem <- struct{}{}
-	return &limitedConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+// admit registers c under every limit that applies, closing idle
+// connections of the same client to make room where it can. It returns nil
+// when c must be refused.
+func (l *limitedListener) admit(c net.Conn) *limitedConn {
+	lim := l.lim.Load()
+	var ip netip.Addr
+	if tcp, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+		ip = tcp.AddrPort().Addr().WithZone("").Unmap()
+	}
+	checks := lim.checksFor(ip)
+	lc := &limitedConn{Conn: c, l: l, writeIdle: lim.writeIdle}
+	for attempt := 0; attempt <= len(checks); attempt++ {
+		l.mu.Lock()
+		if lim.max > 0 && l.total >= lim.max {
+			l.mu.Unlock()
+			l.refuse()
+			return nil
+		}
+		full := -1
+		for i, ck := range checks {
+			if len(l.groups[ck.key]) >= ck.max {
+				full = i
+				break
+			}
+		}
+		if full < 0 {
+			l.total++
+			for _, ck := range checks {
+				g := l.groups[ck.key]
+				if g == nil {
+					g = map[*limitedConn]struct{}{}
+					l.groups[ck.key] = g
+				}
+				g[lc] = struct{}{}
+				lc.keys = append(lc.keys, ck.key)
+			}
+			l.mu.Unlock()
+			return lc
+		}
+		victim := l.oldestIdleLocked(checks[full].key)
+		l.mu.Unlock()
+		if victim == nil {
+			l.refuse()
+			return nil
+		}
+		l.evicted.Add(1)
+		if l.metrics != nil {
+			l.metrics.connEvicted.Add(1)
+		}
+		_ = victim.Close() // releases its slots before the next attempt
+	}
+	l.refuse()
+	return nil
+}
+
+func (l *limitedListener) refuse() {
+	l.rejected.Add(1)
+	if l.metrics != nil {
+		l.metrics.connRejected.Add(1)
+	}
+}
+
+// oldestIdleLocked picks the connection in group key that has been idle
+// (between requests) the longest, at least connEvictMinIdle; nil if none.
+func (l *limitedListener) oldestIdleLocked(key netip.Prefix) *limitedConn {
+	cutoff := time.Now().Add(-connEvictMinIdle).UnixNano()
+	var best *limitedConn
+	var bestAt int64
+	for c := range l.groups[key] {
+		at := c.idleSince.Load()
+		if at == 0 || at > cutoff {
+			continue
+		}
+		if best == nil || at < bestAt {
+			best, bestAt = c, at
+		}
+	}
+	return best
+}
+
+func (l *limitedListener) release(c *limitedConn) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.total--
+	for _, k := range c.keys {
+		if g := l.groups[k]; g != nil {
+			delete(g, c)
+			if len(g) == 0 {
+				delete(l.groups, k)
+			}
+		}
+	}
 }
 
 type limitedConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	l         *limitedListener
+	keys      []netip.Prefix // limit groups this connection counts in
+	once      sync.Once
+	writeIdle time.Duration
+	// idleSince is when http.Server last reported the connection idle
+	// (UnixNano); 0 while a request is in progress, before the first one,
+	// or after a hijack (WebSocket).
+	idleSince atomic.Int64
+}
+
+// trackConnState records idle periods of a listener's connections for
+// eviction (http.Server.ConnState). TLS connections are unwrapped.
+func trackConnState(c net.Conn, state http.ConnState) {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	lc, ok := c.(*limitedConn)
+	if !ok {
+		return
+	}
+	if state == http.StateIdle {
+		lc.idleSince.Store(time.Now().UnixNano())
+	} else {
+		lc.idleSince.Store(0)
+	}
+}
+
+// Write gives every write its own deadline, so a client that stops reading
+// cannot hold the connection (and its slot) forever. It also covers
+// connections hijacked for WebSocket. When write_timeout_sec is set this is
+// off and http.Server's own, total limit applies (see connLimitsFrom).
+func (c *limitedConn) Write(p []byte) (int, error) {
+	if c.writeIdle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.writeIdle))
+	}
+	return c.Conn.Write(p)
 }
 
 func (c *limitedConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.once.Do(func() { c.l.release(c) })
 	return err
 }
 
@@ -5276,37 +6347,35 @@ func (s *Server) Run() error {
 	installFallbackResolver(cfg.Listen.DNSServers, s.log)
 
 	if cfg.Listen.HTTPS != "" {
-		ln, err := listenLimited(cfg.Listen.HTTPS, cfg.Limits.MaxConnections)
+		ln, err := listenLimited(cfg.Listen.HTTPS, connLimitsFrom(cfg.Limits, cfg.Listen.TrustedProxies))
 		if err != nil {
 			return fmt.Errorf("HTTPS listener %s: %w", cfg.Listen.HTTPS, err)
 		}
+		ln.metrics, s.httpsLn = s.metrics, ln
 		s.httpsSrv = s.newHTTPServer(cfg.Listen.HTTPS, s.certs.acmeChallengeHandler(s))
 		s.httpsSrv.TLSConfig = s.tlsConfig()
 		tlsLn := tls.NewListener(ln, s.httpsSrv.TLSConfig)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			s.log.Infof("HTTPS listening on %s", cfg.Listen.HTTPS)
 			if err := s.httpsSrv.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
 				s.log.Errorf("HTTPS: %v", err)
 			}
-		}()
+		})
 	}
 
 	if cfg.Listen.HTTP != "" {
-		ln, err := listenLimited(cfg.Listen.HTTP, cfg.Limits.MaxConnections)
+		ln, err := listenLimited(cfg.Listen.HTTP, connLimitsFrom(cfg.Limits, cfg.Listen.TrustedProxies))
 		if err != nil {
 			return fmt.Errorf("HTTP listener %s: %w", cfg.Listen.HTTP, err)
 		}
+		ln.metrics, s.httpLn = s.metrics, ln
 		s.httpSrv = s.newHTTPServer(cfg.Listen.HTTP, s.httpEntryHandler())
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			s.log.Infof("HTTP listening on %s", cfg.Listen.HTTP)
 			if err := s.httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				s.log.Errorf("HTTP: %v", err)
 			}
-		}()
+		})
 	}
 
 	if cfg.Admin.Enabled && cfg.Admin.Listen != "" {
@@ -5321,14 +6390,12 @@ func (s *Server) Run() error {
 			return fmt.Errorf("admin listener %s: %w", cfg.Admin.Listen, err)
 		}
 		s.adminSrv = s.newHTTPServer(cfg.Admin.Listen, s.adminHandler())
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			s.log.Infof("Admin API listening on http://%s", cfg.Admin.Listen)
 			if err := s.adminSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				s.log.Errorf("Admin: %v", err)
 			}
-		}()
+		})
 	}
 
 	if s.certs.acme != nil {
@@ -5347,20 +6414,28 @@ func (s *Server) Run() error {
 	s.sup.start(s.ctx, cfg)
 
 	s.printBanner()
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		s.log.Warnf("running as root: cron jobs and supervised processes run as root too; " +
+			"\"webhost service -install\" sets up an unprivileged \"" + appName + "\" user")
+	}
+	sdNotify("READY=1\nSTATUS=serving")
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	for {
 		sg := <-sig
 		if sg == syscall.SIGHUP {
+			sdNotify("RELOADING=1\nSTATUS=reloading")
 			if err := s.Reload(); err != nil {
 				s.log.Errorf("reload: %v", err)
 			}
+			sdNotify("READY=1\nSTATUS=serving")
 			continue
 		}
 		s.log.Infof("received signal %s, shutting down...", sg)
 		break
 	}
+	sdNotify("STOPPING=1")
 
 	timeout := time.Duration(cfg.Limits.ShutdownTimeoutSec) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -5380,6 +6455,22 @@ func (s *Server) Run() error {
 	}
 	s.log.Infof("stopped")
 	return nil
+}
+
+// sdNotify sends a state change to systemd (sd_notify(3)) when it started us
+// with Type=notify. Without $NOTIFY_SOCKET it does nothing. A leading "@"
+// names an abstract socket, which the net package handles itself.
+func sdNotify(state string) {
+	addr := os.Getenv("NOTIFY_SOCKET")
+	if addr == "" || (addr[0] != '/' && addr[0] != '@') {
+		return
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: addr, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(state))
 }
 
 // stdoutIsTerminal: escape sequences only for an interactive terminal, not
@@ -5443,13 +6534,21 @@ func (s *Server) Reload() error {
 	s.state = newState
 	s.cfg = cfg
 	s.access.format.Store(cfg.Log.Format)
-	s.log.level.Store(int32(parseLevel(cfg.Log.Level)))
+	s.log.SetLevel(cfg.Log.Level)
 	s.mu.Unlock()
 	s.certs.replaceManual(newState.manual)
+	// Connection limits apply to new connections from now on; addresses
+	// and max_connections_* need no restart (the listen addresses do).
+	lim := connLimitsFrom(cfg.Limits, cfg.Listen.TrustedProxies)
+	for _, ln := range []*limitedListener{s.httpLn, s.httpsLn} {
+		if ln != nil {
+			ln.setLimits(lim)
+		}
+	}
 	if old != nil && old.cancel != nil {
 		old.cancel()
 	}
-	atomic.AddInt64(&s.reloads, 1)
+	s.reloads.Add(1)
 	s.log.Infof("configuration reloaded: %d site(s)", len(cfg.Sites))
 	if s.certs.acme != nil {
 		s.certs.startRenewal(s.ctx, s.acmeDomains())
@@ -5467,51 +6566,85 @@ func (s *Server) Reload() error {
 func (s *Server) adminHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status": "ok", "uptime_sec": int64(time.Since(s.startedAt).Seconds()), "version": version,
+	// Method and wildcard patterns (Go 1.22): the mux answers 405 with an
+	// Allow header by itself, and handlers read {name} with r.PathValue.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			// No version here: /healthz needs no token. /api/v1/status has it.
+			"status": "ok", "uptime_sec": int64(time.Since(s.startedAt).Seconds()),
 		})
 	})
-	mux.HandleFunc("/metrics", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /metrics", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		s.metrics.writeProm(w)
 	}))
-	mux.HandleFunc("/api/v1/status", s.requireToken(s.handleStatus))
-	mux.HandleFunc("/api/v1/sites", s.requireToken(s.handleSites))
-	mux.HandleFunc("/api/v1/reload", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
-			return
-		}
+	mux.HandleFunc("GET /api/v1/status", s.requireToken(s.handleStatus))
+	mux.HandleFunc("GET /api/v1/sites", s.requireToken(s.handleSites))
+	mux.HandleFunc("POST /api/v1/reload", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Reload(); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
 	}))
-	mux.HandleFunc("/api/v1/certs", s.requireToken(s.handleCerts))
-	mux.HandleFunc("/api/v1/sites/", s.requireToken(s.handleSiteAction))
-	mux.HandleFunc("/api/v1/backups", s.requireToken(s.handleBackups))
-	mux.HandleFunc("/api/v1/backups/", s.requireToken(s.handleBackupAction))
-	mux.HandleFunc("/api/v1/cron", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/v1/certs", s.requireToken(s.handleCerts))
+	// One route per site action, each with its method: reads are GET,
+	// anything that changes state is POST only. The catch-all route that
+	// used to take any method let "GET .../disable" switch a site off.
+	siteRoutes := []struct{ method, action string }{
+		{http.MethodGet, ""},
+		{http.MethodGet, "releases"},
+		{http.MethodPost, "deploy"},
+		{http.MethodPost, "rollback"},
+		{http.MethodPost, "enable"},
+		{http.MethodPost, "disable"},
+		{http.MethodPost, "maintenance/on"},
+		{http.MethodPost, "maintenance/off"},
+	}
+	for _, rt := range siteRoutes {
+		pattern := rt.method + " /api/v1/sites/{name}"
+		if rt.action != "" {
+			pattern += "/" + rt.action
+		}
+		mux.HandleFunc(pattern, s.requireToken(func(w http.ResponseWriter, r *http.Request) {
+			s.handleSiteAction(w, r, rt.action)
+		}))
+	}
+	mux.HandleFunc("GET /api/v1/backups", s.requireToken(s.handleBackups))
+	mux.HandleFunc("POST /api/v1/backups", s.requireToken(s.handleBackups))
+	mux.HandleFunc("GET /api/v1/backups/{name}", s.requireToken(s.handleBackupAction))
+	mux.HandleFunc("POST /api/v1/backups/{name}/restore", s.requireToken(s.handleBackupAction))
+	mux.HandleFunc("GET /api/v1/cron", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.sched.jobsSnapshot())
 	}))
-	mux.HandleFunc("/api/v1/cron/", s.requireToken(s.handleCronAction))
-	mux.HandleFunc("/api/v1/mail/queue", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/cron/{name}/run", s.requireToken(s.handleCronAction))
+	mux.HandleFunc("GET /api/v1/mail/queue", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		q := s.mail.queueSnapshot(limit)
 		if q == nil {
-			q = []map[string]interface{}{}
+			q = []map[string]any{}
 		}
 		writeJSON(w, http.StatusOK, q)
 	}))
-	mux.HandleFunc("/api/v1/mail/send", s.requireToken(s.handleMailSend))
-	mux.HandleFunc("/api/v1/processes", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/mail/send", s.requireToken(s.handleMailSend))
+	mux.HandleFunc("GET /api/v1/processes", s.requireToken(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.sup.snapshot())
 	}))
-	mux.HandleFunc("/api/v1/processes/", s.requireToken(s.handleProcessAction))
-	mux.HandleFunc("/", s.requireToken(s.handleDashboard))
-	return mux
+	mux.HandleFunc("POST /api/v1/processes/{name}/restart", s.requireToken(s.handleProcessAction))
+	// The HTML shell of the panel holds no data and needs no token, so a plain
+	// browser can open it; it asks for the token and sends it as a Bearer
+	// header to /api/v1/*. Every API route and /metrics stay token-only.
+	mux.HandleFunc("GET /{$}", s.handleDashboard)
+	// Anything the mux cannot route (unknown path → 404, wrong method → 405
+	// with Allow) still needs the token first, so the API layout stays private.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, pattern := mux.Handler(r)
+		if pattern == "" {
+			s.requireToken(h.ServeHTTP)(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requireToken(next http.HandlerFunc) http.HandlerFunc {
@@ -5559,21 +6692,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if rs.pool != nil {
 			for _, u := range rs.pool.ups {
-				si.Upstreams = append(si.Upstreams, upInfo{u.raw, u.isHealthy(), atomic.LoadInt64(&u.inflight)})
+				si.Upstreams = append(si.Upstreams, upInfo{u.raw, u.isHealthy(), u.inflight.Load()})
 			}
 		}
 		sites = append(sites, si)
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"version":     version,
 		"go":          runtime.Version(),
 		"pid":         os.Getpid(),
 		"uptime_sec":  int64(time.Since(s.startedAt).Seconds()),
-		"reloads":     atomic.LoadInt64(&s.reloads),
-		"in_flight":   atomic.LoadInt64(&s.metrics.inFlight),
-		"conns_total": atomic.LoadInt64(&s.metrics.totalConns),
+		"reloads":     s.reloads.Load(),
+		"in_flight":   s.metrics.inFlight.Load(),
+		"conns_total": s.metrics.totalConns.Load(),
 		"goroutines":  runtime.NumGoroutine(),
 		"mem_alloc":   ms.Alloc,
 		"listen":      cfg.Listen,
@@ -5650,17 +6783,8 @@ func (s *Server) handleCerts(w http.ResponseWriter, r *http.Request) {
 		add(h, src, c)
 	}
 	s.certs.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ca": filepath.Join(s.certs.dir, "ca.crt"), "certificates": out})
-}
-
-// splitAction parses <prefix>{name}/{action} (the action may be absent).
-func splitAction(p, prefix string) (name, action string) {
-	rest := strings.Trim(strings.TrimPrefix(p, prefix), "/")
-	if i := strings.LastIndex(rest, "/"); i >= 0 {
-		return rest[:i], rest[i+1:]
-	}
-	return rest, ""
+	slices.SortFunc(out, func(a, b certInfo) int { return strings.Compare(a.Host, b.Host) })
+	writeJSON(w, http.StatusOK, map[string]any{"ca": filepath.Join(s.certs.dir, "ca.crt"), "certificates": out})
 }
 
 // /api/v1/backups: GET lists backups, POST creates one now.
@@ -5669,17 +6793,27 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		list := listBackups(s.backupDir())
 		if list == nil {
-			list = []map[string]interface{}{}
+			list = []map[string]any{}
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"dir": s.backupDir(), "backups": list})
+		writeJSON(w, http.StatusOK, map[string]any{"dir": s.backupDir(), "backups": list})
 	case http.MethodPost:
 		file, err := s.makeBackup()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		s.log.Infof("backup created via Admin API: %s", file)
-		writeJSON(w, http.StatusOK, map[string]string{"name": filepath.Base(file), "file": file})
+		withSites := s.getConfig().Backup.IncludeSites
+		contents := "config, certificates and database"
+		if withSites {
+			contents += ", site files"
+		} else {
+			contents += "; site files are NOT included (set backup.include_sites to true to include them)"
+		}
+		s.log.Infof("backup created via Admin API: %s (%s)", file, contents)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name": filepath.Base(file), "file": file,
+			"with_sites": withSites, "contents": contents,
+		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
 	}
@@ -5688,7 +6822,10 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 // /api/v1/backups/{name} GET - download the archive
 // /api/v1/backups/{name}/restore POST - restore (?sites=1 also restores site content)
 func (s *Server) handleBackupAction(w http.ResponseWriter, r *http.Request) {
-	name, action := splitAction(r.URL.Path, "/api/v1/backups/")
+	name, action := r.PathValue("name"), ""
+	if r.Method == http.MethodPost {
+		action = "restore" // routed only from POST /api/v1/backups/{name}/restore
+	}
 	if name == "" || name != filepath.Base(name) || !strings.HasPrefix(name, "backup-") || !strings.HasSuffix(name, ".tar.gz") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid backup name: " + name})
 		return
@@ -5725,7 +6862,7 @@ func (s *Server) handleBackupAction(w http.ResponseWriter, r *http.Request) {
 		}
 		report, err := s.restoreBackup(work, withSites)
 		if report == nil {
-			report = map[string]interface{}{}
+			report = map[string]any{}
 		}
 		report["restored_from"] = name
 		report["safety_backup"] = filepath.Base(safety)
@@ -5751,8 +6888,8 @@ func (s *Server) handleBackupAction(w http.ResponseWriter, r *http.Request) {
 
 // /api/v1/cron/{name}/run - run the job outside its schedule.
 func (s *Server) handleCronAction(w http.ResponseWriter, r *http.Request) {
-	name, action := splitAction(r.URL.Path, "/api/v1/cron/")
-	if r.Method != http.MethodPost || action != "run" || name == "" {
+	name := r.PathValue("name")
+	if name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "need POST /api/v1/cron/{name}/run"})
 		return
 	}
@@ -5760,13 +6897,13 @@ func (s *Server) handleCronAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]interface{}{"job": name, "started": true})
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": name, "started": true})
 }
 
 // /api/v1/processes/{name}/restart - restart the external process.
 func (s *Server) handleProcessAction(w http.ResponseWriter, r *http.Request) {
-	name, action := splitAction(r.URL.Path, "/api/v1/processes/")
-	if r.Method != http.MethodPost || action != "restart" || name == "" {
+	name := r.PathValue("name")
+	if name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "need POST /api/v1/processes/{name}/restart"})
 		return
 	}
@@ -5774,21 +6911,17 @@ func (s *Server) handleProcessAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"process": name, "restarted": true})
+	writeJSON(w, http.StatusOK, map[string]any{"process": name, "restarted": true})
 }
 
 // /api/v1/sites/{name}/{action}
-func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/sites/")
-	parts := strings.SplitN(strings.Trim(rest, "/"), "/", 2)
-	if len(parts) == 0 || parts[0] == "" {
+// handleSiteAction runs one site action; adminHandler routes each action
+// with its own method, so the method is already checked here.
+func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request, action string) {
+	name := r.PathValue("name")
+	if name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site name not specified"})
 		return
-	}
-	name := parts[0]
-	action := ""
-	if len(parts) > 1 {
-		action = parts[1]
 	}
 
 	var target *SiteConfig
@@ -5823,7 +6956,7 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"current":  currentRelease(target.Root),
 			"releases": rels,
 		})
@@ -5838,7 +6971,7 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		} else {
 			atomic.StoreInt32(&rsite.maintenance, 0)
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"site": name, "maintenance": on})
+		writeJSON(w, http.StatusOK, map[string]any{"site": name, "maintenance": on})
 	case "enable", "disable":
 		disable := action == "disable"
 		// Edit only this site's flag in the file on disk (not the live
@@ -5854,7 +6987,7 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"site": name, "disabled": disable})
+		writeJSON(w, http.StatusOK, map[string]any{"site": name, "disabled": disable})
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action: " + action})
 	}
@@ -5973,6 +7106,16 @@ func currentRelease(root string) string {
 // Symbolic links inside the tree are recreated as links or, if the file system
 // does not support them, as copies of their content.
 func copyTree(src, dst string) error {
+	top, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
+	return copyTreeIn(top, src, dst)
+}
+
+// copyTreeIn copies src to dst; top is the resolved top of the copy, which
+// every copied symlink must resolve inside.
+func copyTreeIn(top, src, dst string) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return err
@@ -6000,13 +7143,15 @@ func copyTree(src, dst string) error {
 			if filepath.IsAbs(target) || target == ".." || strings.HasPrefix(target, ".."+string(filepath.Separator)) {
 				continue
 			}
-			joined := filepath.Clean(filepath.Join(filepath.Dir(sp), target))
-			if !pathInside(src, joined) && joined != src {
+			// Resolve the whole chain on disk: a lexical check passes links
+			// that go through another link ("b -> ../..", "a -> b/../..").
+			real, err := filepath.EvalSymlinks(sp)
+			if err != nil || (real != top && !pathInside(top, real)) {
 				continue
 			}
 			_ = os.Symlink(target, dp)
 		case e.IsDir():
-			if err := copyTree(sp, dp); err != nil {
+			if err := copyTreeIn(top, sp, dp); err != nil {
 				return err
 			}
 		default:
@@ -6115,7 +7260,7 @@ func unpackTarGz(r io.Reader, dest string, maxBytes int64) (int, error) {
 			if err := ensureDir(target); err != nil {
 				return files, err
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if files >= 100000 {
 				return files, errors.New("archive file count limit exceeded")
 			}
@@ -6125,7 +7270,8 @@ func unpackTarGz(r io.Reader, dest string, maxBytes int64) (int, error) {
 			if st, err := os.Lstat(target); err == nil && !st.Mode().IsRegular() {
 				return files, fmt.Errorf("unsafe path in archive: %s", hdr.Name)
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o777)
+			// No world/group-writable files from an archive.
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o777&^0o022)
 			if err != nil {
 				return files, err
 			}
@@ -6165,14 +7311,19 @@ func pathInside(base, p string) bool {
 // sortReleases orders releases from newest to oldest. "legacy-<stamp>" is
 // sorted by its time and counts as older than a release with the same stamp.
 func sortReleases(names []string) {
-	sort.SliceStable(names, func(i, j int) bool {
-		a, b := names[i], names[j]
-		la, lb := strings.HasPrefix(a, "legacy-"), strings.HasPrefix(b, "legacy-")
-		sa, sb := strings.TrimPrefix(a, "legacy-"), strings.TrimPrefix(b, "legacy-")
-		if sa != sb {
-			return sa > sb
+	slices.SortStableFunc(names, func(a, b string) int {
+		sa, la := strings.CutPrefix(a, "legacy-")
+		sb, lb := strings.CutPrefix(b, "legacy-")
+		if c := strings.Compare(sb, sa); c != 0 {
+			return c // newest first
 		}
-		return !la && lb
+		switch {
+		case !la && lb:
+			return -1
+		case la && !lb:
+			return 1
+		}
+		return 0
 	})
 }
 
@@ -6256,7 +7407,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request, site *Site
 	}
 	pruneReleases(rels, site.Deploy.KeepReleases)
 	s.log.Infof("deploy site %s: release %s (%d files)", site.Name, stamp, files)
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"site": site.Name, "release": stamp, "files": files, "path": releasePath,
 	})
 }
@@ -6297,13 +7448,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request, site *Si
 			return
 		}
 	}
-	found := false
-	for _, rel := range rels {
-		if rel == want {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(rels, want)
 	if !found {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "release not found: " + want})
 		return
@@ -6313,7 +7458,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request, site *Si
 		return
 	}
 	s.log.Infof("rollback site %s to release %s", site.Name, want)
-	writeJSON(w, http.StatusOK, map[string]interface{}{"site": site.Name, "release": want})
+	writeJSON(w, http.StatusOK, map[string]any{"site": site.Name, "release": want})
 }
 
 func pruneReleases(rels string, keep int) {
@@ -6339,56 +7484,103 @@ func pruneReleases(rels string, keep int) {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such endpoint"})
-		return
-	}
-	cfg := s.getConfig()
-	state := s.getState()
-	var b bytes.Buffer
-	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+	// Static shell only: no version, no site list, no paths, no token. The
+	// data is loaded by the script below from /api/v1/status, which needs the
+	// Bearer token. The token lives in sessionStorage of this tab only and is
+	// sent only in the Authorization header (no cookie, no query string).
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	_, _ = w.Write([]byte(dashboardHTML))
+}
+
+const dashboardHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>webhost — panel</title>
 <style>body{font:14px/1.6 system-ui,sans-serif;margin:0;background:#0b1020;color:#e5e7eb}
 .wrap{max-width:1000px;margin:0 auto;padding:32px 16px}h1{font-size:22px}
 table{width:100%;border-collapse:collapse;margin:16px 0;background:#111827;border-radius:8px;overflow:hidden}
 th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #1f2937;font-size:13px}
 th{background:#1f2937;color:#9ca3af;font-weight:600}
-.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}</style>
-</head><body><div class="wrap"><h1>webhost — control panel</h1>`)
-	fmt.Fprintf(&b, `<p class="muted">version %s · uptime %s · in-flight requests: %d · goroutines: %d</p>`,
-		version, time.Since(s.startedAt).Truncate(time.Second), atomic.LoadInt64(&s.metrics.inFlight), runtime.NumGoroutine())
-	b.WriteString(`<table><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr>`)
-	for _, rs := range state.sites {
-		src := rs.root
-		if rs.cfg.Type == "proxy" {
-			src = strings.Join(rs.cfg.Upstreams, ", ")
-		} else if rs.cfg.Type == "redirect" {
-			src = rs.cfg.RedirectTo
-		}
-		status := `<span class="ok">active</span>`
-		if atomic.LoadInt32(&rs.maintenance) == 1 {
-			status = `<span class="bad">maintenance</span>`
-		}
-		if rs.pool != nil {
-			up, total := 0, len(rs.pool.ups)
-			for _, u := range rs.pool.ups {
-				if u.isHealthy() {
-					up++
-				}
-			}
-			status += fmt.Sprintf(` <span class="muted">(backends %d/%d)</span>`, up, total)
-		}
-		fmt.Fprintf(&b, `<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>`,
-			htmlEscape(rs.cfg.Name), htmlEscape(rs.cfg.Type), htmlEscape(strings.Join(rs.cfg.Domains, ", ")),
-			htmlEscape(src), status)
-	}
-	b.WriteString(`</table>`)
-	fmt.Fprintf(&b, `<p class="muted">config: <code>%s</code> · data: <code>%s</code> · metrics: <a style="color:#60a5fa" href="/metrics">/metrics</a> (Bearer)</p>`,
-		htmlEscape(s.cfgPath), htmlEscape(cfg.DataDir))
-	b.WriteString(`</div></body></html>`)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(b.Bytes())
-}
+.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}
+input{background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 8px;min-width:320px}
+button{background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 12px;cursor:pointer}</style>
+</head><body><div class="wrap"><h1>webhost — control panel</h1>
+<form id="login"><label>Admin token: <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+<button type="submit">Open</button> <span id="msg" class="bad"></span></form>
+<div id="panel" hidden><p id="info" class="muted"></p>
+<table><thead><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr></thead><tbody id="sites"></tbody></table>
+<p class="muted" id="paths"></p><p><button id="logout" type="button">Forget token</button></p></div>
+</div>
+<script>
+(function () {
+  var KEY = 'webhost.admin.token';
+  var login = document.getElementById('login'), panel = document.getElementById('panel');
+  var msg = document.getElementById('msg'), input = document.getElementById('token');
+  function saved() { try { return sessionStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function save(t) { try { if (t) { sessionStorage.setItem(KEY, t); } else { sessionStorage.removeItem(KEY); } } catch (e) {} }
+  function cell(row, text, tag) {
+    var td = document.createElement('td'), el = document.createElement(tag || 'span');
+    el.textContent = text; td.appendChild(el); row.appendChild(td); return el;
+  }
+  function show(st) {
+    document.getElementById('info').textContent = 'version ' + st.version + ' · uptime ' + st.uptime_sec +
+      ' s · in-flight requests: ' + st.in_flight + ' · goroutines: ' + st.goroutines;
+    var body = document.getElementById('sites');
+    body.textContent = '';
+    (st.sites || []).forEach(function (s) {
+      var row = document.createElement('tr');
+      var name = cell(row, s.name, 'b');
+      cell(row, s.type);
+      cell(row, (s.domains || []).join(', '));
+      var src = s.root || '';
+      if (s.type === 'proxy') { src = (s.upstreams || []).map(function (u) { return u.url; }).join(', '); }
+      cell(row, src, 'code');
+      var status = s.disabled ? 'disabled' : (s.maintenance ? 'maintenance' : 'active');
+      var el = cell(row, status);
+      el.className = (s.disabled || s.maintenance) ? 'bad' : 'ok';
+      if (s.upstreams && s.upstreams.length) {
+        var up = s.upstreams.filter(function (u) { return u.healthy; }).length;
+        var m = cell(row, ' (backends ' + up + '/' + s.upstreams.length + ')');
+        m.className = 'muted';
+      }
+      body.appendChild(row);
+    });
+    document.getElementById('paths').textContent = 'config: ' + (st.config || '') + ' · data: ' + (st.data_dir || '');
+    login.hidden = true; panel.hidden = false;
+  }
+  function load(t) {
+    msg.textContent = '';
+    fetch('/api/v1/status', { headers: { 'Authorization': 'Bearer ' + t }, credentials: 'omit', cache: 'no-store' })
+      .then(function (resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          save(''); login.hidden = false; panel.hidden = true;
+          msg.textContent = 'Invalid token';
+          return null;
+        }
+        if (!resp.ok) { msg.textContent = 'Error ' + resp.status; return null; }
+        return resp.json();
+      })
+      .then(function (st) { if (st) { save(t); show(st); } })
+      .catch(function () { msg.textContent = 'Request failed'; });
+  }
+  login.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var t = input.value.trim();
+    input.value = '';
+    if (t) { load(t); }
+  });
+  document.getElementById('logout').addEventListener('click', function () {
+    save(''); panel.hidden = true; login.hidden = false;
+  });
+  var t = saved();
+  if (t) { load(t); }
+})();
+</script>
+</body></html>`
 
 // ============================================================================
 // CLI
@@ -6482,7 +7674,7 @@ Operations:
   webhost mail      [queue] [-limit N] [-config FILE]               outbound mail queue
   webhost mail send -to ADDR -subject TEXT -text TEXT|-text-file F  queue a message (also -html-file, -from)
   webhost ps        [list | restart NAME] [-config FILE]            supervised processes (PHP-FPM, etc.)
-  webhost hash      PASSWORD                                        password hash for basic-auth
+  webhost hash      [PASSWORD]                                      password hash for basic-auth (asks if omitted)
   webhost ca        [-config FILE]                                  local CA path and how to trust it
   webhost roots     [-import FILE.pem] [-config FILE]              trusted roots for outbound HTTPS
   webhost version
@@ -6654,10 +7846,12 @@ func cmdInit(args []string) error {
 		},
 		&SiteConfig{
 			Name: "php-site", Domains: []string{"php.localhost"}, Disabled: true, Type: "fastcgi",
-			Root:    filepath.Join(dataDir, "sites", "php-site", "current"),
-			FastCGI: FastCGIConfig{Address: "unix:/run/php/php-fpm.sock", IndexFile: "index.php", SplitPath: ".php", TimeoutSec: 60},
-			TLS:     TLSConfig{Enabled: true, MinVersion: "1.2"},
-			Deploy:  DeployConfig{Enabled: true, KeepReleases: 5},
+			Root: filepath.Join(dataDir, "sites", "php-site", "current"),
+			FastCGI: FastCGIConfig{Address: "unix:/run/php/php-fpm.sock", IndexFile: "index.php", SplitPath: ".php", TimeoutSec: 60,
+				ReadOnlyExt: []string{"css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico",
+					"woff", "woff2", "ttf", "otf", "txt", "xml", "json", "pdf", "mp4", "webm", "mp3", "html", "htm"}},
+			TLS:    TLSConfig{Enabled: true, MinVersion: "1.2"},
+			Deploy: DeployConfig{Enabled: true, KeepReleases: 5},
 		},
 		&SiteConfig{
 			Name: "spa", Domains: []string{"spa.localhost"}, Disabled: true, Type: "spa",
@@ -6681,7 +7875,7 @@ func cmdInit(args []string) error {
 	}
 
 	lg := newLogger("info", os.Stdout)
-	if _, err := newCertManager(filepath.Join(dataDir, "certs"), lg); err != nil {
+	if _, err := newCertManager(filepath.Join(dataDir, "certs"), lg, localCANames(cfg)...); err != nil {
 		return err
 	}
 
@@ -6691,6 +7885,16 @@ func cmdInit(args []string) error {
 	fmt.Printf("  Admin token  : %s\n", cfg.Admin.Token)
 	fmt.Printf("  Local CA     : %s\n\n", filepath.Join(dataDir, "certs", "ca.crt"))
 	fmt.Printf("  Start: webhost run -config %s\n\n", cfgPath)
+	if *domain != "" {
+		// Running init -domain is taken as the operator's choice to use
+		// Let's Encrypt, so agree_tos stays true and the setup keeps working;
+		// but the agreement is now stated explicitly, with how to undo it.
+		fmt.Printf("  NOTICE: Let's Encrypt is enabled for %s, and 'acme.agree_tos' was set to true in\n", *domain)
+		fmt.Printf("          %s. By using Let's Encrypt you agree to its Subscriber Agreement:\n", cfgPath)
+		fmt.Printf("          https://letsencrypt.org/repository/\n")
+		fmt.Printf("          If you do not agree, set 'agree_tos': false under 'acme' in the config;\n")
+		fmt.Printf("          certificates will then not be requested.\n\n")
+	}
 	return nil
 }
 
@@ -6910,9 +8114,9 @@ func cmdMailSend(args []string) error {
 	if len(pos) > 0 || strings.TrimSpace(*to) == "" {
 		return errors.New("usage: webhost mail send -to ADDR[,ADDR] -subject TEXT (-text TEXT | -text-file FILE) [-html-file FILE] [-from ADDR]")
 	}
-	msg := map[string]interface{}{"subject": *subject, "from": *from}
+	msg := map[string]any{"subject": *subject, "from": *from}
 	var rcpts []string
-	for _, a := range strings.Split(*to, ",") {
+	for a := range strings.SplitSeq(*to, ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			rcpts = append(rcpts, a)
 		}
@@ -7148,12 +8352,55 @@ func cmdRollback(args []string) error {
 	return nil
 }
 
+// cmdHash prints a password hash for auth.users. Without an argument the
+// password is read from stdin (without echo on a terminal where stty
+// exists): a password on the command line stays in the shell history and is
+// visible in ps.
 func cmdHash(args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: webhost hash PASSWORD")
+	if len(args) >= 1 && args[0] != "-" {
+		fmt.Fprintln(os.Stderr, "note: a password on the command line is visible in ps and the shell history; "+
+			"run \"webhost hash\" without arguments to type it instead")
+		fmt.Println(hashPassword(args[0]))
+		return nil
 	}
-	fmt.Println(hashPassword(args[0]))
+	pw, err := readPassword("Password: ")
+	if err != nil {
+		return err
+	}
+	if pw == "" {
+		return errors.New("empty password")
+	}
+	fmt.Println(hashPassword(pw))
 	return nil
+}
+
+// readPassword reads one line from stdin. On a Unix terminal echo is turned
+// off with stty for the duration (the standard library has no terminal API).
+func readPassword(prompt string) (string, error) {
+	interactive := false
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		interactive = true
+	}
+	if interactive {
+		fmt.Fprint(os.Stderr, prompt)
+		if runtime.GOOS != "windows" && commandExists("stty") {
+			off := exec.Command("stty", "-echo")
+			off.Stdin = os.Stdin
+			if off.Run() == nil {
+				defer func() {
+					on := exec.Command("stty", "echo")
+					on.Stdin = os.Stdin
+					_ = on.Run()
+					fmt.Fprintln(os.Stderr)
+				}()
+			}
+		}
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
 }
 
 func cmdCA(args []string) error {
@@ -7337,7 +8584,7 @@ func cmdService(args []string) error {
 	cfgPath := fs.String("config", filepath.Join(defaultDataDir(), "config.json"), "path to config.json")
 	install := fs.Bool("install", false, "write service file and enable autostart")
 	uninstall := fs.Bool("uninstall", false, "disable autostart and remove service file")
-	user := fs.String("user", "", "user the service runs as (default: current user)")
+	user := fs.String("user", "", "user the service runs as (default: current user; under root on Linux: a dedicated \""+appName+"\" system user, created on -install)")
 	kindFlag := fs.String("type", "", "init system: systemd|openrc|runit|rc.d|launchd|schtasks")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -7356,10 +8603,22 @@ func cmdService(args []string) error {
 	}
 	dataDir := filepath.Dir(absCfg)
 
+	kind := initSystem(*kindFlag)
+	if kind == "" {
+		kind = detectInitSystem()
+	}
+
 	runAs := *user
+	dedicated := false
 	if runAs == "" {
 		if isRootUser() {
+			// A service started by root used to run as root as well. On
+			// Linux it now gets an unprivileged system user of its own; the
+			// unit grants CAP_NET_BIND_SERVICE for ports 80 and 443.
 			runAs = "root"
+			if runtime.GOOS == "linux" && (kind == initSystemd || kind == initOpenRC) {
+				runAs, dedicated = appName, true
+			}
 		} else if u := os.Getenv("USER"); u != "" {
 			runAs = u
 		} else if u := os.Getenv("USERNAME"); u != "" {
@@ -7369,16 +8628,12 @@ func cmdService(args []string) error {
 		}
 	}
 
-	kind := initSystem(*kindFlag)
-	if kind == "" {
-		kind = detectInitSystem()
-	}
 	if kind == initNone {
 		return fmt.Errorf("could not detect init system on %s; "+
 			"specify it explicitly: -type systemd|openrc|runit|rc.d|launchd|schtasks", runtime.GOOS)
 	}
 
-	unit, err := buildServiceUnit(kind, exe, absCfg, dataDir, runAs)
+	unit, err := buildServiceUnit(kind, exe, absCfg, dataDir, runAs, serviceWritablePaths(absCfg, dataDir))
 	if err != nil {
 		return err
 	}
@@ -7389,6 +8644,26 @@ func cmdService(args []string) error {
 	case *install:
 		if err := checkServiceConfig(absCfg, exe); err != nil {
 			return err
+		}
+		if dedicated {
+			if err := ensureServiceUser(runAs, dataDir); err != nil {
+				return err
+			}
+			// Only the data directory is handed over. Paths outside it (the
+			// parent of a site root such as /var/www, a log directory such as
+			// /var/log) may hold system files: chowning them recursively gave
+			// the service user root-owned files like /var/lib/dpkg/info/*.
+			own, outside := splitServicePaths(serviceWritablePaths(absCfg, dataDir), dataDir)
+			if err := chownRootOwned(own, runAs); err != nil {
+				return err
+			}
+			for _, p := range outside {
+				fmt.Fprintf(os.Stderr, "note: %s is outside the data directory and was not chowned; "+
+					"give %s write access to the parts it needs (releases/, the site root) yourself\n", p, runAs)
+			}
+		}
+		if runAs == "root" {
+			fmt.Fprintln(os.Stderr, "warning: the service will run as root; pass -user NAME to run it unprivileged")
 		}
 		return installService(unit)
 	default:
@@ -7419,9 +8694,78 @@ func checkServiceConfig(cfgPath, exe string) error {
 	return nil
 }
 
-func buildServiceUnit(kind initSystem, exe, cfg, dataDir, user string) (*serviceUnit, error) {
+// serviceProtectHome picks ProtectHome= for the unit: "true" hides /home,
+// /root and /run/user entirely; "read-only" is used when the binary or one of
+// the writable paths lives there (ReadWritePaths= then re-allows writes).
+func serviceProtectHome(exe string, rw []string) string {
+	for _, p := range append([]string{exe}, rw...) {
+		for _, h := range []string{"/home", "/root", "/run/user"} {
+			if p == h || strings.HasPrefix(p, h+"/") {
+				return "read-only"
+			}
+		}
+	}
+	return "true"
+}
+
+// splitServicePaths separates the paths inside the data directory (handed to
+// the service user on -install) from those outside it (left to the admin).
+func splitServicePaths(paths []string, dataDir string) (own, outside []string) {
+	for _, p := range paths {
+		if p == dataDir || strings.HasPrefix(p, dataDir+string(filepath.Separator)) {
+			own = append(own, p)
+		} else {
+			outside = append(outside, p)
+		}
+	}
+	return own, outside
+}
+
+// serviceWritablePaths lists what the service must be able to write: the
+// data directory plus, from the config when it loads, the log and backup
+// directories and the parent of every site root (deploys put releases there).
+func serviceWritablePaths(cfgPath, dataDir string) []string {
+	paths := []string{dataDir}
+	if cfg, err := loadConfig(cfgPath); err == nil {
+		add := func(p string) {
+			if p == "" {
+				return
+			}
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dataDir, p)
+			}
+			paths = append(paths, filepath.Clean(p))
+		}
+		add(cfg.DataDir)
+		add(cfg.Log.Dir)
+		add(cfg.Backup.Dir)
+		for _, sc := range cfg.Sites {
+			if sc != nil && sc.Root != "" {
+				add(filepath.Dir(sc.Root))
+			}
+		}
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	// Drop paths inside another listed path.
+	out := paths[:0]
+	for _, p := range paths {
+		if len(out) > 0 && strings.HasPrefix(p, out[len(out)-1]+string(filepath.Separator)) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func buildServiceUnit(kind initSystem, exe, cfg, dataDir, user string, rw []string) (*serviceUnit, error) {
+	if len(rw) == 0 {
+		rw = []string{dataDir}
+	}
 	switch kind {
 	case initSystemd:
+		// "-" before a path: a missing directory is not an error.
+		rwLine := "-" + strings.Join(rw, " -")
 		return &serviceUnit{
 			kind: kind,
 			path: "/etc/systemd/system/" + appName + ".service",
@@ -7432,25 +8776,47 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# webhost reports readiness (READY=1) and reloads over $NOTIFY_SOCKET.
+Type=notify
 User=%[2]s
 ExecStart=%[3]s run -config %[4]s
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
+WorkingDirectory=%[5]s
+
+# Ports 80/443 without root.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
-PrivateTmp=true
+
+# Sandbox. ProtectSystem=full keeps /usr, /boot and /etc read-only; "strict"
+# would also break PHP-FPM and cron commands that write under /var or /run.
 ProtectSystem=full
-ProtectHome=false
-ReadWritePaths=%[5]s
-WorkingDirectory=%[5]s
+ProtectHome=%[7]s
+ReadWritePaths=%[6]s
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
-`, appName, user, exe, cfg, dataDir),
+`, appName, user, exe, cfg, dataDir, rwLine, serviceProtectHome(exe, rw)),
 			enable:  []string{"systemctl", "daemon-reload"},
 			disable: []string{"systemctl", "disable", "--now", appName},
 			hint:    "systemctl status " + appName,
@@ -7468,6 +8834,8 @@ description="Universal site hosting server"
 command="%[2]s"
 command_args="run -config %[3]s"
 command_user="%[4]s"
+# Ports 80/443 without root (OpenRC 0.45+).
+capabilities="^cap_net_bind_service"
 command_background="yes"
 pidfile="/run/%[1]s.pid"
 directory="%[5]s"
@@ -7669,6 +9037,103 @@ func runServiceCmd(argv []string) error {
 	return nil
 }
 
+// ensureServiceUser creates the system user the service runs as, if it does
+// not exist yet: no login shell, no home of its own (the data directory).
+func ensureServiceUser(name, home string) error {
+	if _, err := user.Lookup(name); err == nil {
+		return nil
+	}
+	var argv []string
+	switch {
+	case commandExists("useradd"):
+		argv = []string{"useradd", "--system", "--user-group", "--no-create-home",
+			"--home-dir", home, "--shell", "/usr/sbin/nologin", name}
+	case commandExists("adduser"): // Alpine / BusyBox
+		argv = []string{"adduser", "-S", "-D", "-H", "-h", home, "-s", "/sbin/nologin", name}
+	default:
+		return fmt.Errorf("cannot create user %q: neither useradd nor adduser found; create it or pass -user", name)
+	}
+	if err := runServiceCmd(argv); err != nil {
+		return err
+	}
+	fmt.Printf("system user created: %s\n", name)
+	return nil
+}
+
+// fileOwnerUID reads the owner from a Unix stat result. It goes through
+// reflect because syscall.Stat_t does not exist on Windows, and this single
+// file must build for every target.
+func fileOwnerUID(fi fs.FileInfo) (uint64, bool) {
+	v := reflect.ValueOf(fi.Sys())
+	if v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return 0, false
+	}
+	f := v.FieldByName("Uid")
+	if !f.IsValid() || !f.CanUint() {
+		return 0, false
+	}
+	return f.Uint(), true
+}
+
+func commandExists(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+// chownRootOwned hands the service's writable directories to the service
+// user. Only entries owned by root change owner: files that already belong to
+// someone else (for example www-data content) are left alone. Symlinks are
+// not followed.
+func chownRootOwned(paths []string, name string) error {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return err
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return fmt.Errorf("user %s: unexpected uid/gid %q/%q", name, u.Uid, u.Gid)
+	}
+	changed := 0
+	for _, root := range paths {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return nil
+			}
+			owner, ok := fileOwnerUID(fi)
+			if !ok || owner != 0 {
+				// Never descend into a directory someone else owns: its owner
+				// could swap a subdirectory for a symlink (to /etc) between
+				// listing and Lchown, and the walk would follow it.
+				if d != nil && d.IsDir() && p != root {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if err := os.Lchown(p, uid, gid); err != nil {
+				return err
+			}
+			changed++
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("chown %s: %w", root, err)
+		}
+	}
+	fmt.Printf("ownership of %d root-owned entries in %s given to %s\n", changed, strings.Join(paths, ", "), name)
+	return nil
+}
+
 const demoIndexHTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -7756,55 +9221,70 @@ var (
 	rootPoolVal  *x509.CertPool
 	rootPoolFrom string
 	rootPoolErr  error
+
+	rootPoolBaked, rootPoolImported int // certificate counts, for describeRoots
 )
 
 // extraRootsPath is where a user can put their own bundle
 // (webhost roots -import FILE). Set when the config is loaded.
 var extraRootsPath atomic.Value // string
 
-// rootPool returns the roots for all outbound TLS: the system store when it
-// has one, otherwise the roots baked in by the linker or found on disk.
+// countPEMCerts counts the certificates in a PEM bundle that x509 can parse.
+// (CertPool.Subjects, used for this before, is deprecated since Go 1.18.)
+func countPEMCerts(b []byte) int {
+	n := 0
+	for len(b) > 0 {
+		var blk *pem.Block
+		blk, b = pem.Decode(b)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" || len(blk.Headers) != 0 {
+			continue
+		}
+		if _, err := x509.ParseCertificate(blk.Bytes); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// rootPool returns the roots for all outbound TLS. Roots baked in by the
+// linker are registered with x509.SetFallbackRoots (Go 1.20+): the standard
+// library uses them only when the system has no usable store (an empty
+// container, a system without a CA bundle), and the system store otherwise.
 // Roots imported with "webhost roots -import" are added in both cases.
 func rootPool() (*x509.CertPool, string, error) {
 	rootPoolOnce.Do(func() {
-		if p, err := x509.SystemCertPool(); err == nil && p != nil && (len(p.Subjects()) > 0 || platformRootStore()) {
-			from := "system"
-			if extra, _ := extraRootsPath.Load().(string); extra != "" {
-				if b, err := os.ReadFile(extra); err == nil && p.AppendCertsFromPEM(b) {
-					from += ", " + extra
+		var fallback *x509.CertPool
+		if bakedRoots != "" {
+			if b, err := decodeBakedRoots(bakedRoots); err == nil {
+				fb := x509.NewCertPool()
+				if fb.AppendCertsFromPEM(b) {
+					fallback = fb
+					rootPoolBaked = countPEMCerts(b)
+					x509.SetFallbackRoots(fb)
 				}
 			}
-			rootPoolVal, rootPoolFrom = p, from
-			return
 		}
-		pool := x509.NewCertPool()
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
 		var sources []string
-
-		if bakedRoots != "" {
-			pem, err := decodeBakedRoots(bakedRoots)
-			if err == nil && pool.AppendCertsFromPEM(pem) {
-				sources = append(sources, "baked in at build time")
+		switch {
+		case fallback != nil && pool.Equal(fallback):
+			sources = append(sources, "baked in at build time")
+		case !pool.Equal(x509.NewCertPool()):
+			sources = append(sources, "system")
+		}
+		if extra, _ := extraRootsPath.Load().(string); extra != "" {
+			if b, err := os.ReadFile(extra); err == nil && pool.AppendCertsFromPEM(b) {
+				rootPoolImported = countPEMCerts(b)
+				sources = append(sources, extra)
 			}
 		}
-		if p, _ := extraRootsPath.Load().(string); p != "" {
-			if b, err := os.ReadFile(p); err == nil && pool.AppendCertsFromPEM(b) {
-				sources = append(sources, p)
-			}
-		}
-		for _, p := range []string{
-			"/etc/ssl/certs/ca-certificates.crt",
-			"/etc/pki/tls/certs/ca-bundle.crt",
-			"/etc/ssl/cert.pem",
-			"/usr/local/etc/ssl/cert.pem",
-			"/etc/ssl/ca-bundle.pem",
-		} {
-			b, err := os.ReadFile(p)
-			if err == nil && pool.AppendCertsFromPEM(b) {
-				sources = append(sources, p)
-				break
-			}
-		}
-		if len(pool.Subjects()) == 0 {
+		if len(sources) == 0 {
 			rootPoolErr = errors.New("no trusted root certificates: " +
 				"place a bundle with \"webhost roots -import FILE.pem\" " +
 				"or build the binary with the \"build\" subcommand on a machine that has certificates")
@@ -7815,27 +9295,21 @@ func rootPool() (*x509.CertPool, string, error) {
 	return rootPoolVal, rootPoolFrom, rootPoolErr
 }
 
-// platformRootStore: on these systems Go verifies through the OS store, and a
-// SystemCertPool lists no Subjects although it works. Treating it as empty
-// threw the OS store away (Windows ended up with no roots at all).
-func platformRootStore() bool {
-	switch runtime.GOOS {
-	case "windows", "darwin", "ios":
-		return true
+// describeRoots is a human-readable summary of rootPool's result. The system
+// store is not counted: on Windows and macOS Go verifies through the OS and
+// does not hold the certificates itself.
+func describeRoots(_ *x509.CertPool, from string) string {
+	var parts []string
+	if strings.HasPrefix(from, "system") {
+		parts = append(parts, "system certificate store")
 	}
-	return false
-}
-
-// describeRoots is a human-readable summary of rootPool's result.
-func describeRoots(pool *x509.CertPool, from string) string {
-	n := len(pool.Subjects()) // only the certificates that Go itself holds
-	if strings.HasPrefix(from, "system") && platformRootStore() {
-		if n > 0 {
-			return fmt.Sprintf("OS certificate store + %d imported (%s)", n, from)
-		}
-		return "OS certificate store"
+	if strings.HasPrefix(from, "baked") {
+		parts = append(parts, fmt.Sprintf("%d baked in at build time", rootPoolBaked))
 	}
-	return fmt.Sprintf("%d (%s)", n, from)
+	if rootPoolImported > 0 {
+		parts = append(parts, fmt.Sprintf("%d imported", rootPoolImported))
+	}
+	return strings.Join(parts, " + ") + " (" + from + ")"
 }
 
 func decodeBakedRoots(s string) ([]byte, error) {
@@ -7881,7 +9355,7 @@ func systemHasResolvConf() bool {
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "nameserver" {
 			return true
 		}
@@ -7896,7 +9370,7 @@ func fallbackResolver(servers []string) *net.Resolver {
 	if len(servers) == 0 {
 		servers = publicResolvers
 	}
-	var seq uint32
+	var seq atomic.Uint32
 	return &net.Resolver{
 		PreferGo:     true,
 		StrictErrors: false,
@@ -7904,7 +9378,7 @@ func fallbackResolver(servers []string) *net.Resolver {
 			d := net.Dialer{Timeout: 4 * time.Second}
 			// Every attempt starts with a different server, so one provider being
 			// down does not turn into a timeout on every lookup.
-			start := int(atomic.AddUint32(&seq, 1))
+			start := int(seq.Add(1))
 			var lastErr error
 			for i := 0; i < len(servers); i++ {
 				addr := servers[(start+i)%len(servers)]
@@ -8058,8 +9532,8 @@ func parseCronSpec(expr string) (*cronSchedule, error) {
 
 func parseCronShorthand(expr string) (*cronSchedule, error) {
 	lower := strings.ToLower(expr)
-	if strings.HasPrefix(lower, "@every") {
-		d, err := time.ParseDuration(strings.TrimSpace(strings.TrimPrefix(lower, "@every")))
+	if after, ok := strings.CutPrefix(lower, "@every"); ok {
+		d, err := time.ParseDuration(strings.TrimSpace(after))
 		if err != nil {
 			return nil, fmt.Errorf("@every: %w", err)
 		}
@@ -8100,7 +9574,7 @@ func parseCronField(field string, min, max int, names map[string]int) (uint64, b
 	var mask uint64
 	isStar := field == "*" || strings.HasPrefix(field, "*/")
 
-	for _, part := range strings.Split(field, ",") {
+	for part := range strings.SplitSeq(field, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return 0, false, errors.New("empty list element")
@@ -8229,10 +9703,10 @@ type cronJob struct {
 	running  bool
 }
 
-func (j *cronJob) snapshot() map[string]interface{} {
+func (j *cronJob) snapshot() map[string]any {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	m := map[string]interface{}{
+	m := map[string]any{
 		"name":    j.cfg.Name,
 		"spec":    j.cfg.Spec,
 		"runs":    j.runs,
@@ -8276,12 +9750,7 @@ func newScheduler(srv *Server) *scheduler {
 func (sc *scheduler) isCurrent(j *cronJob) bool {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
-	for _, x := range sc.jobs {
-		if x == j {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(sc.jobs, j)
 }
 
 // load reads the jobs from the config. An invalid schedule is no reason
@@ -8429,10 +9898,7 @@ func (sc *scheduler) nearest() (time.Duration, *cronJob) {
 	if best == nil {
 		return 0, nil
 	}
-	wait := time.Until(bestAt)
-	if wait < 0 {
-		wait = 0
-	}
+	wait := max(time.Until(bestAt), 0)
 	return wait, best
 }
 
@@ -8561,13 +10027,13 @@ func (sc *scheduler) builtinTask(name string) func(context.Context) error {
 			return s.mail.flush(ctx)
 		}
 	case "cert-renew":
-		return func(context.Context) error {
+		return func(ctx context.Context) error {
 			domains := s.acmeDomains()
 			if len(domains) == 0 {
 				return nil
 			}
 			for _, d := range domains {
-				s.certs.ensureACME(d)
+				s.certs.ensureACME(ctx, d)
 			}
 			return nil
 		}
@@ -8607,10 +10073,10 @@ func (sc *scheduler) builtinTask(name string) func(context.Context) error {
 }
 
 // jobsSnapshot is the job status for the Admin API.
-func (sc *scheduler) jobsSnapshot() []map[string]interface{} {
+func (sc *scheduler) jobsSnapshot() []map[string]any {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
-	out := make([]map[string]interface{}, 0, len(sc.jobs))
+	out := make([]map[string]any, 0, len(sc.jobs))
 	for _, j := range sc.jobs {
 		out = append(out, j.snapshot())
 	}
@@ -8674,11 +10140,15 @@ type mailer struct {
 	srv *Server
 	lg  *Logger
 
-	mu  sync.RWMutex
-	cfg MailConfig
-	key *rsa.PrivateKey
+	mu    sync.RWMutex
+	cfg   MailConfig
+	key   *rsa.PrivateKey
+	edKey ed25519.PrivateKey
 
-	busy int32 // flush must not run concurrently with itself
+	stsMu    sync.Mutex
+	stsCache map[string]mtaSTSPolicy // recipient domain -> cached MTA-STS policy
+
+	busy atomic.Int32 // flush must not run concurrently with itself
 }
 
 func newMailer(srv *Server) *mailer {
@@ -8714,16 +10184,33 @@ func (m *mailer) reload(cfg *Config) {
 	var key *rsa.PrivateKey
 	if mc.DKIMKeyFile != "" {
 		k, err := loadRSAKey(mc.DKIMKeyFile)
-		if err != nil {
-			m.lg.Errorf("dkim: key %s: %v — signing disabled", mc.DKIMKeyFile, err)
-		} else {
+		switch {
+		case err != nil:
+			m.lg.Errorf("dkim: key %s: %v — RSA signing disabled", mc.DKIMKeyFile, err)
+		case k.N.BitLen() < 1024:
+			// RFC 8301: verifiers must not accept keys below 1024 bits.
+			m.lg.Errorf("dkim: key %s is %d bits, below the 1024-bit minimum (RFC 8301) — RSA signing disabled", mc.DKIMKeyFile, k.N.BitLen())
+		default:
+			if k.N.BitLen() < 2048 {
+				m.lg.Warnf("dkim: key %s is %d bits; 2048 bits is the recommended size (RFC 8301)", mc.DKIMKeyFile, k.N.BitLen())
+			}
 			key = k
+		}
+	}
+	var edKey ed25519.PrivateKey
+	if mc.DKIMEd25519KeyFile != "" {
+		k, err := loadEd25519Key(mc.DKIMEd25519KeyFile)
+		if err != nil {
+			m.lg.Errorf("dkim: key %s: %v — Ed25519 signing disabled", mc.DKIMEd25519KeyFile, err)
+		} else {
+			edKey = k
 		}
 	}
 
 	m.mu.Lock()
 	m.cfg = mc
 	m.key = key
+	m.edKey = edKey
 	m.mu.Unlock()
 }
 
@@ -8739,6 +10226,12 @@ func (m *mailer) dkimKey() *rsa.PrivateKey {
 	return m.key
 }
 
+func (m *mailer) dkimEdKey() ed25519.PrivateKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.edKey
+}
+
 // start launches background delivery of the queue.
 func (m *mailer) start(ctx context.Context, cfg *Config) {
 	m.reload(cfg)
@@ -8750,9 +10243,16 @@ func (m *mailer) start(ctx context.Context, cfg *Config) {
 	if mc.Relay != "" {
 		route = "via relay " + mc.Relay
 	}
-	dkim := "without DKIM"
+	var sigs []string
 	if m.dkimKey() != nil {
-		dkim = fmt.Sprintf("DKIM %s._domainkey.%s", mc.DKIMSelector, mc.DKIMDomain)
+		sigs = append(sigs, fmt.Sprintf("DKIM rsa %s._domainkey.%s", mc.DKIMSelector, mc.DKIMDomain))
+	}
+	if m.dkimEdKey() != nil {
+		sigs = append(sigs, fmt.Sprintf("DKIM ed25519 %s._domainkey.%s", mc.DKIMEd25519Selector, mc.DKIMDomain))
+	}
+	dkim := "without DKIM"
+	if len(sigs) > 0 {
+		dkim = strings.Join(sigs, ", ")
 	}
 	m.lg.Infof("mail: %s, %s", route, dkim)
 	if n := m.queueLen(); n > 0 {
@@ -8829,10 +10329,10 @@ func (m *mailer) Send(ctx context.Context, msg outgoingMail) (string, error) {
 
 // flush tries to deliver everything that is due.
 func (m *mailer) flush(ctx context.Context) error {
-	if !atomic.CompareAndSwapInt32(&m.busy, 0, 1) {
+	if !m.busy.CompareAndSwap(0, 1) {
 		return nil // already running
 	}
-	defer atomic.StoreInt32(&m.busy, 0)
+	defer m.busy.Store(0)
 
 	db := m.srv.db
 	if db == nil {
@@ -8882,10 +10382,7 @@ func (m *mailer) flush(ctx context.Context) error {
 		msg.LastError = err.Error()
 		// Exponential backoff, capped at six hours: growing further makes no
 		// sense, and a message should not be stuck for a day.
-		wait := time.Duration(mc.RetrySec) * time.Second * (1 << minInt(msg.Attempts-1, 8))
-		if wait > 6*time.Hour {
-			wait = 6 * time.Hour
-		}
+		wait := min(time.Duration(mc.RetrySec)*time.Second*(1<<minInt(msg.Attempts-1, 8)), 6*time.Hour)
 		msg.NextTry = time.Now().Add(wait)
 		if msg.Attempts >= mc.MaxRetries {
 			msg.State = "failed"
@@ -8918,14 +10415,14 @@ func (m *mailer) deliver(ctx context.Context, msg *outgoingMail) error {
 		if !strings.Contains(addr, ":") {
 			addr = net.JoinHostPort(addr, "587")
 		}
-		return m.sendVia(ctx, addr, envFrom, msg.To, data, mc.User, mc.Password, false, false)
+		return m.sendVia(ctx, addr, envFrom, msg.To, data, mc.User, mc.Password, smtpMode{})
 	}
 
 	// Direct delivery: recipients are grouped by domain, one SMTP session
 	// per domain instead of one per address.
 	byDomain := map[string][]string{}
 	for _, to := range msg.To {
-		at := strings.LastIndex(to, "@")
+		at := strings.LastIndexByte(to, '@')
 		if at < 0 {
 			continue
 		}
@@ -8949,10 +10446,28 @@ func (m *mailer) deliver(ctx context.Context, msg *outgoingMail) error {
 			}
 			continue
 		}
+		// MTA-STS (RFC 8461): with an enforcing policy, deliver only to the
+		// listed MX hosts, over TLS with a valid certificate, never in plain.
+		pol := m.mtaSTS(ctx, domain)
+		if pol.Mode == "enforce" {
+			allowed := hosts[:0:0]
+			for _, h := range hosts {
+				if pol.matchMX(h) {
+					allowed = append(allowed, h)
+				}
+			}
+			if len(allowed) == 0 {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: no MX host matches its MTA-STS policy", domain)
+				}
+				continue
+			}
+			hosts = allowed
+		}
 		var lastErr error
 		ok := false
 		for _, h := range hosts {
-			if err := m.sendMX(ctx, net.JoinHostPort(h, "25"), envFrom, rcpts, data); err != nil {
+			if err := m.sendMX(ctx, net.JoinHostPort(h, "25"), envFrom, rcpts, data, pol.Mode == "enforce"); err != nil {
 				lastErr = err
 				continue
 			}
@@ -8971,14 +10486,39 @@ func (m *mailer) deliver(ctx context.Context, msg *outgoingMail) error {
 // sendMX delivers to one MX host with opportunistic TLS (RFC 7435): with
 // starttls "auto" a server whose TLS is broken still gets the message, over
 // a new plain connection, as it would from any other MTA.
-func (m *mailer) sendMX(ctx context.Context, addr, from string, to []string, data []byte) error {
-	err := m.sendVia(ctx, addr, from, to, data, "", "", true, false)
+func (m *mailer) sendMX(ctx context.Context, addr, from string, to []string, data []byte, stsEnforce bool) error {
+	if stsEnforce {
+		return m.sendVia(ctx, addr, from, to, data, "", "", smtpMode{mx: true, requireVerifiedTLS: true})
+	}
+	err := m.sendVia(ctx, addr, from, to, data, "", "", smtpMode{mx: true})
 	var tlsErr *starttlsError
 	if errors.As(err, &tlsErr) && m.config().StartTLS == "auto" {
 		m.lg.Warnf("mail: %v — retrying %s without TLS", err, addr)
-		err = m.sendVia(ctx, addr, from, to, data, "", "", true, true)
+		err = m.sendVia(ctx, addr, from, to, data, "", "", smtpMode{mx: true, plain: true})
 	}
 	return err
+}
+
+// smtpMode is how one SMTP session treats TLS.
+type smtpMode struct {
+	// mx: direct delivery to a recipient's MX (opportunistic TLS with
+	// starttls "auto"); otherwise the session goes to the configured relay.
+	mx bool
+	// plain: no STARTTLS at all (the retry after a broken MX TLS).
+	plain bool
+	// requireVerifiedTLS: STARTTLS with a certificate valid for the MX host
+	// name is mandatory (MTA-STS "enforce").
+	requireVerifiedTLS bool
+}
+
+// relayImplicitTLS reports whether the relay session starts with TLS
+// (RFC 8314 "submissions" on port 465, or starttls "implicit").
+func relayImplicitTLS(mc MailConfig, addr string) bool {
+	if strings.EqualFold(mc.StartTLS, "implicit") {
+		return true
+	}
+	_, port, _ := net.SplitHostPort(addr)
+	return port == "465" && !strings.EqualFold(mc.StartTLS, "never")
 }
 
 // starttlsError: the STARTTLS handshake failed; the connection is unusable.
@@ -8995,12 +10535,29 @@ func (e *starttlsError) Unwrap() error { return e.err }
 // MX certificates rarely match their host names, and verification without
 // a way to insist on TLS protects nothing (the relay keeps verifying, as
 // the password travels there). plain: do not use STARTTLS at all.
-func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, data []byte, user, pass string, mx, plain bool) error {
+func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, data []byte, user, pass string, mode smtpMode) error {
 	mc := m.config()
 	timeout := time.Duration(mc.TimeoutSec) * time.Second
+	mx, plain := mode.mx, mode.plain
+	host, _, _ := net.SplitHostPort(addr)
+	relayTLSConfig := func() *tls.Config {
+		tc := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: mc.InsecureSkipVerify}
+		if pool, _, perr := rootPool(); perr == nil {
+			tc.RootCAs = pool
+		}
+		return tc
+	}
 
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	implicit := !mx && relayImplicitTLS(mc, addr)
+	var conn net.Conn
+	var err error
+	if implicit {
+		d := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: relayTLSConfig()}
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	} else {
+		d := net.Dialer{Timeout: timeout}
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return fmt.Errorf("connecting to %s: %w", addr, err)
 	}
@@ -9008,7 +10565,6 @@ func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, da
 	// a goroutine forever.
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	host, _, _ := net.SplitHostPort(addr)
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()
@@ -9020,13 +10576,16 @@ func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, da
 		return fmt.Errorf("EHLO: %w", err)
 	}
 
-	tlsUsed := false
-	if mc.StartTLS != "never" && !plain {
+	tlsUsed := implicit
+	// For a relay "auto" now means "always": a man in the middle could
+	// strip STARTTLS from the EHLO answer and get the password and mail
+	// in plain text. Only an explicit "never" allows that.
+	required := mc.StartTLS == "always" || mode.requireVerifiedTLS || (!mx && mc.StartTLS != "never")
+	if !implicit && (mode.requireVerifiedTLS || (mc.StartTLS != "never" && !plain)) {
 		if ok, _ := c.Extension("STARTTLS"); ok {
-			tc := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12,
-				InsecureSkipVerify: mc.InsecureSkipVerify || (mx && mc.StartTLS == "auto")}
-			if pool, _, perr := rootPool(); perr == nil {
-				tc.RootCAs = pool
+			tc := relayTLSConfig()
+			if mx {
+				tc.InsecureSkipVerify = !mode.requireVerifiedTLS && (mc.InsecureSkipVerify || mc.StartTLS == "auto")
 			}
 			if err := c.StartTLS(tc); err != nil {
 				// The connection is in an unknown state after a failed
@@ -9034,8 +10593,12 @@ func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, da
 				return &starttlsError{addr: addr, err: err}
 			}
 			tlsUsed = true
-		} else if mc.StartTLS == "always" {
-			return fmt.Errorf("%s does not support STARTTLS, but always is required", addr)
+		} else if required {
+			why := fmt.Sprintf("starttls %q", mc.StartTLS)
+			if mode.requireVerifiedTLS {
+				why = "MTA-STS policy enforce"
+			}
+			return fmt.Errorf("%s does not offer STARTTLS, but TLS is required (%s)", addr, why)
 		}
 	}
 
@@ -9048,7 +10611,9 @@ func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, da
 			if err := c.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
 				return fmt.Errorf("auth plain: %w", err)
 			}
-		case strings.Contains(mechs, "CRAM-MD5"):
+		case !tlsUsed && strings.Contains(mechs, "CRAM-MD5"):
+			// Only for a relay configured with starttls "never": over TLS
+			// PLAIN is used, and CRAM-MD5's MD5 challenge is obsolete.
 			if err := c.Auth(smtp.CRAMMD5Auth(user, pass)); err != nil {
 				return fmt.Errorf("auth cram-md5: %w", err)
 			}
@@ -9079,12 +10644,165 @@ func (m *mailer) sendVia(ctx context.Context, addr, from string, to []string, da
 	return c.Quit()
 }
 
+// mtaSTSPolicy is a recipient domain's MTA-STS policy (RFC 8461).
+type mtaSTSPolicy struct {
+	Mode    string   // enforce | testing | none | "" (no policy)
+	MX      []string // patterns: "mail.example.com", "*.example.net"
+	ID      string   // the TXT record's id=
+	expires time.Time
+}
+
+// matchMX reports whether an MX host name matches one of the policy's
+// patterns ("*." matches exactly one leftmost label, RFC 8461 §4.1).
+func (p mtaSTSPolicy) matchMX(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, pat := range p.MX {
+		pat = strings.ToLower(strings.TrimSuffix(pat, "."))
+		if rest, ok := strings.CutPrefix(pat, "*."); ok {
+			if i := strings.IndexByte(host, '.'); i > 0 && host[i+1:] == rest {
+				return true
+			}
+			continue
+		}
+		if host == pat {
+			return true
+		}
+	}
+	return false
+}
+
+// parseMTASTSPolicy parses the policy file body (RFC 8461 §3.2).
+func parseMTASTSPolicy(body string) (mtaSTSPolicy, time.Duration, error) {
+	var p mtaSTSPolicy
+	var maxAge time.Duration
+	version := ""
+	for line := range strings.SplitSeq(body, "\n") {
+		k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
+		if !ok {
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		switch k {
+		case "version":
+			version = v
+		case "mode":
+			p.Mode = v
+		case "mx":
+			p.MX = append(p.MX, v)
+		case "max_age":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+				maxAge = time.Duration(min(n, 31557600)) * time.Second
+			}
+		}
+	}
+	if version != "STSv1" {
+		return p, 0, errors.New("not an STSv1 policy")
+	}
+	switch p.Mode {
+	case "enforce", "testing", "none":
+	default:
+		return p, 0, fmt.Errorf("unknown mode %q", p.Mode)
+	}
+	if p.Mode != "none" && len(p.MX) == 0 {
+		return p, 0, errors.New("policy lists no mx")
+	}
+	return p, maxAge, nil
+}
+
+// mtaSTS returns the domain's MTA-STS policy: the TXT record
+// _mta-sts.<domain> announces one, the HTTPS file
+// https://mta-sts.<domain>/.well-known/mta-sts.txt holds it. Policies are
+// cached for max_age; a failed refresh keeps a cached enforce policy (the
+// whole point is that an attacker cannot switch it off by blocking DNS/HTTPS).
+func (m *mailer) mtaSTS(ctx context.Context, domain string) mtaSTSPolicy {
+	domain = strings.ToLower(domain)
+	m.stsMu.Lock()
+	cached, have := m.stsCache[domain]
+	m.stsMu.Unlock()
+	now := time.Now()
+	if have && now.Before(cached.expires) {
+		return cached
+	}
+	txts, err := net.DefaultResolver.LookupTXT(ctx, "_mta-sts."+domain)
+	id := ""
+	for _, t := range txts {
+		if strings.HasPrefix(t, "v=STSv1") {
+			for field := range strings.SplitSeq(t, ";") {
+				if v, ok := strings.CutPrefix(strings.TrimSpace(field), "id="); ok {
+					id = v
+				}
+			}
+		}
+	}
+	if err != nil || id == "" {
+		if have {
+			return cached // keep a known policy until it expires
+		}
+		return mtaSTSPolicy{}
+	}
+	if have && cached.ID == id {
+		cached.expires = now.Add(time.Hour) // unchanged: recheck the TXT later
+		m.storeSTS(domain, cached)
+		return cached
+	}
+	p, maxAge, err := m.fetchMTASTS(ctx, domain)
+	if err != nil {
+		m.lg.Warnf("mail: MTA-STS policy of %s: %v", domain, err)
+		if have {
+			return cached
+		}
+		return mtaSTSPolicy{}
+	}
+	p.ID = id
+	p.expires = now.Add(max(maxAge, time.Hour))
+	m.storeSTS(domain, p)
+	return p
+}
+
+func (m *mailer) storeSTS(domain string, p mtaSTSPolicy) {
+	m.stsMu.Lock()
+	defer m.stsMu.Unlock()
+	if m.stsCache == nil {
+		m.stsCache = map[string]mtaSTSPolicy{}
+	}
+	m.stsCache[domain] = p
+}
+
+func (m *mailer) fetchMTASTS(ctx context.Context, domain string) (mtaSTSPolicy, time.Duration, error) {
+	client, err := newOutboundClient(30 * time.Second)
+	if err != nil {
+		return mtaSTSPolicy{}, 0, err
+	}
+	// RFC 8461 §3.3: redirects must not be followed.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://mta-sts."+domain+"/.well-known/mta-sts.txt", nil)
+	if err != nil {
+		return mtaSTSPolicy{}, 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return mtaSTSPolicy{}, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return mtaSTSPolicy{}, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); ct != "text/plain" {
+		return mtaSTSPolicy{}, 0, fmt.Errorf("content type %q, want text/plain", ct)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return mtaSTSPolicy{}, 0, err
+	}
+	return parseMTASTSPolicy(string(body))
+}
+
 // mxHosts returns the domain's mail servers in order of preference. Without
 // MX records, RFC 5321 says to deliver to the domain's own A/AAAA.
 func (m *mailer) mxHosts(ctx context.Context, domain string) ([]string, error) {
 	mxs, err := net.DefaultResolver.LookupMX(ctx, domain)
 	if err == nil && len(mxs) > 0 {
-		sort.SliceStable(mxs, func(i, j int) bool { return mxs[i].Pref < mxs[j].Pref })
+		slices.SortStableFunc(mxs, func(a, b *net.MX) int { return cmp.Compare(a.Pref, b.Pref) })
 		hosts := make([]string, 0, len(mxs))
 		for _, mx := range mxs {
 			if h := strings.TrimSuffix(mx.Host, "."); h != "" {
@@ -9166,9 +10884,11 @@ func (m *mailer) buildMessage(msg *outgoingMail) ([]byte, error) {
 	}
 
 	var out bytes.Buffer
-	if sig, err := m.dkimSignature(hdrs, body); err != nil {
+	sigs, err := m.dkimSignatures(hdrs, body)
+	if err != nil {
 		return nil, err
-	} else if sig != "" {
+	}
+	for _, sig := range sigs {
 		out.WriteString(sig + "\r\n")
 	}
 	for _, h := range hdrs {
@@ -9186,15 +10906,38 @@ type mailHeader struct {
 	Value string
 }
 
-// dkimSignature returns the complete DKIM-Signature header line, or
-// an empty string if signing is not configured.
-func (m *mailer) dkimSignature(hdrs []mailHeader, body []byte) (string, error) {
+// dkimSignatures returns the DKIM-Signature header lines: Ed25519 (RFC 8463)
+// and RSA, whichever keys are configured. Receivers that do not know
+// ed25519-sha256 ignore that signature and check the RSA one.
+func (m *mailer) dkimSignatures(hdrs []mailHeader, body []byte) ([]string, error) {
 	mc := m.config()
-	key := m.dkimKey()
-	if key == nil || mc.DKIMDomain == "" || mc.DKIMSelector == "" {
-		return "", nil
+	if mc.DKIMDomain == "" {
+		return nil, nil
 	}
+	var out []string
+	if ed := m.dkimEdKey(); ed != nil && mc.DKIMEd25519Selector != "" {
+		sig, err := dkimSign(hdrs, body, mc.DKIMDomain, mc.DKIMEd25519Selector, "ed25519-sha256", func(sum []byte) ([]byte, error) {
+			return ed25519.Sign(ed, sum), nil // PureEdDSA over the SHA-256 hash (RFC 8463 §3)
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sig)
+	}
+	if key := m.dkimKey(); key != nil && mc.DKIMSelector != "" {
+		sig, err := dkimSign(hdrs, body, mc.DKIMDomain, mc.DKIMSelector, "rsa-sha256", func(sum []byte) ([]byte, error) {
+			return rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum)
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sig)
+	}
+	return out, nil
+}
 
+// dkimSign builds one DKIM-Signature header line (relaxed/relaxed).
+func dkimSign(hdrs []mailHeader, body []byte, domain, selector, algo string, sign func(sum []byte) ([]byte, error)) (string, error) {
 	bh := sha256.Sum256(dkimCanonBodyRelaxed(body))
 
 	// Only headers that are actually present are signed.
@@ -9212,8 +10955,8 @@ func (m *mailer) dkimSignature(hdrs []mailHeader, body []byte) (string, error) {
 		}
 	}
 
-	tag := fmt.Sprintf("v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d; h=%s; bh=%s; b=",
-		mc.DKIMDomain, mc.DKIMSelector, time.Now().Unix(),
+	tag := fmt.Sprintf("v=1; a=%s; c=relaxed/relaxed; d=%s; s=%s; t=%d; h=%s; bh=%s; b=",
+		algo, domain, selector, time.Now().Unix(),
 		strings.Join(names, ":"), base64.StdEncoding.EncodeToString(bh[:]))
 
 	// DKIM-Signature itself is signed with an empty b= and WITHOUT the final
@@ -9221,7 +10964,7 @@ func (m *mailer) dkimSignature(hdrs []mailHeader, body []byte) (string, error) {
 	canon.WriteString(dkimCanonHeaderRelaxed("DKIM-Signature", tag))
 
 	sum := sha256.Sum256([]byte(canon.String()))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	sig, err := sign(sum[:])
 	if err != nil {
 		return "", fmt.Errorf("dkim: signing: %w", err)
 	}
@@ -9261,6 +11004,27 @@ func dkimCanonBodyRelaxed(body []byte) []byte {
 	return []byte(strings.Join(lines[:end], "\r\n") + "\r\n")
 }
 
+// loadEd25519Key reads a PKCS#8 PEM Ed25519 private key.
+func loadEd25519Key(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	blk, _ := pem.Decode(data)
+	if blk == nil {
+		return nil, errors.New("file does not look like PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse key: %w", err)
+	}
+	k, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("key type %T, want Ed25519", parsed)
+	}
+	return k, nil
+}
+
 // loadRSAKey reads a PEM private key (PKCS#1 or PKCS#8).
 func loadRSAKey(path string) (*rsa.PrivateKey, error) {
 	data, err := os.ReadFile(path)
@@ -9294,7 +11058,7 @@ func (m *mailer) queueLen() int {
 }
 
 // queueSnapshot returns the queue for the Admin API (without message bodies).
-func (m *mailer) queueSnapshot(limit int) []map[string]interface{} {
+func (m *mailer) queueSnapshot(limit int) []map[string]any {
 	if m.srv.db == nil {
 		return nil
 	}
@@ -9302,13 +11066,13 @@ func (m *mailer) queueSnapshot(limit int) []map[string]interface{} {
 		limit = 100
 	}
 	res := m.srv.db.Find(mailColl, dbQuery{SortBy: "next_try", Limit: limit})
-	out := make([]map[string]interface{}, 0, len(res))
+	out := make([]map[string]any, 0, len(res))
 	for _, r := range res {
 		var msg outgoingMail
 		if err := json.Unmarshal(r.Doc, &msg); err != nil {
 			continue
 		}
-		item := map[string]interface{}{
+		item := map[string]any{
 			"id":       r.ID,
 			"to":       msg.To,
 			"subject":  msg.Subject,
@@ -9437,12 +11201,20 @@ func (s *Server) backupDir() string {
 	return filepath.Join(cfg.DataDir, "backups")
 }
 
-// makeBackup creates a full backup and returns the path to the archive.
+// makeBackup creates a backup (config, certificates, database; site files
+// only when backup.include_sites is true) and returns the path to the archive.
 func (s *Server) makeBackup() (string, error) {
 	cfg := s.getConfig()
 	dir := s.backupDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
+	}
+	// Backups hold the CA key and the admin token: an existing directory
+	// that others can read is tightened (MkdirAll leaves its mode alone).
+	if fi, err := os.Stat(dir); err == nil && runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, fi.Mode().Perm()&0o700); err == nil {
+			s.log.Warnf("backup: %s was accessible to other users (%v), mode set to %v", dir, fi.Mode().Perm(), fi.Mode().Perm()&0o700)
+		}
 	}
 	now := time.Now()
 	stamp := now.Format("20060102-150405")
@@ -9611,6 +11383,11 @@ func tarAddFile(tw *tar.Writer, name, src string) error {
 		return err
 	}
 	defer f.Close()
+	return tarAddOpened(tw, name, f)
+}
+
+// tarAddOpened writes an already opened regular file into the archive.
+func tarAddOpened(tw *tar.Writer, name string, f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -9638,20 +11415,22 @@ func tarAddFile(tw *tar.Writer, name, src string) error {
 
 // tarAddTree recursively adds the directory to the archive under prefix.
 // A single unreadable file does not ruin the whole backup: it is skipped.
+//
+// The walk goes through os.Root (Go 1.24+): every open and directory read is
+// confined to dir, so a directory that the site's owner swaps for a symlink
+// to "/" between listing and descending cannot pull outside files (when the
+// server runs as root, /etc/shadow) into the backup.
 func tarAddTree(tw *tar.Writer, prefix, dir string) error {
-	root, err := filepath.Abs(dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, err := filepath.Rel(root, p)
+	defer root.Close()
+	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil || rel == "." {
 			return nil
 		}
-		name := prefix + "/" + filepath.ToSlash(rel)
+		name := prefix + "/" + rel
 		info, err := d.Info()
 		if err != nil {
 			return nil
@@ -9666,7 +11445,7 @@ func tarAddTree(tw *tar.Writer, prefix, dir string) error {
 			hdr.Format = tar.FormatPAX
 			return tw.WriteHeader(hdr)
 		case info.Mode()&os.ModeSymlink != 0:
-			target, lerr := os.Readlink(p)
+			target, lerr := root.Readlink(rel)
 			if lerr != nil {
 				return nil
 			}
@@ -9678,8 +11457,16 @@ func tarAddTree(tw *tar.Writer, prefix, dir string) error {
 			hdr.Format = tar.FormatPAX
 			return tw.WriteHeader(hdr)
 		case info.Mode().IsRegular():
-			if err := tarAddFile(tw, name, p); err != nil {
-				return fmt.Errorf("%s: %w", p, err)
+			f, err := root.OpenFile(rel, os.O_RDONLY, 0)
+			if err != nil {
+				return nil // vanished or now points outside the tree
+			}
+			defer f.Close()
+			if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+				return nil
+			}
+			if err := tarAddOpened(tw, name, f); err != nil {
+				return fmt.Errorf("%s: %w", filepath.Join(dir, rel), err)
 			}
 		}
 		return nil
@@ -9704,7 +11491,7 @@ func pruneBackups(dir string, keep int, lg *Logger) {
 	if len(names) <= keep {
 		return
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, n := range names[:len(names)-keep] {
 		if err := os.Remove(filepath.Join(dir, n)); err == nil && lg != nil {
 			lg.Infof("backup removed by rotation: %s", n)
@@ -9713,12 +11500,12 @@ func pruneBackups(dir string, keep int, lg *Logger) {
 }
 
 // listBackups lists backups for the Admin API and the CLI.
-func listBackups(dir string) []map[string]interface{} {
+func listBackups(dir string) []map[string]any {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	out := make([]map[string]interface{}, 0, len(ents))
+	out := make([]map[string]any, 0, len(ents))
 	for _, e := range ents {
 		n := e.Name()
 		if e.IsDir() || !strings.HasPrefix(n, "backup-") || !strings.HasSuffix(n, ".tar.gz") {
@@ -9728,15 +11515,15 @@ func listBackups(dir string) []map[string]interface{} {
 		if err != nil {
 			continue
 		}
-		out = append(out, map[string]interface{}{
+		out = append(out, map[string]any{
 			"name":     n,
 			"path":     filepath.Join(dir, n),
 			"size":     info.Size(),
 			"modified": info.ModTime().Format(time.RFC3339),
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i]["name"].(string) > out[j]["name"].(string)
+	slices.SortFunc(out, func(a, b map[string]any) int {
+		return strings.Compare(b["name"].(string), a["name"].(string))
 	})
 	return out
 }
@@ -9768,7 +11555,7 @@ func safeJoin(base, rel string) (string, error) {
 // with withSites: overwriting live content should be a separate decision.
 //
 // It returns a report of what was restored where.
-func (s *Server) restoreBackup(archive string, withSites bool) (map[string]interface{}, error) {
+func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, error) {
 	f, err := os.Open(archive)
 	if err != nil {
 		return nil, err
@@ -9792,8 +11579,17 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 		}
 	}
 	certDir := filepath.Join(cfg.DataDir, "certs")
+	// Certificates are written through os.Root, like site files: a symlink
+	// directory inside certs (e.g. certs/evilsub -> /elsewhere) used to let
+	// "certs/evilsub/x" be written outside certs.
+	var certRoot *os.Root
+	defer func() {
+		if certRoot != nil {
+			certRoot.Close()
+		}
+	}()
 
-	report := map[string]interface{}{}
+	report := map[string]any{}
 	var skipped []string
 	files := 0
 
@@ -9804,12 +11600,18 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 	staged := map[string]*stagedRestore{}
 	committed := false
 	defer func() {
-		if !committed {
-			for _, st := range staged {
+		for _, st := range staged {
+			st.close()
+			if !committed {
 				_ = os.RemoveAll(st.dir)
 			}
 		}
 	}()
+	// Symlinks from the archive are created only after every file has been
+	// written, and then checked on disk: a chain of links that each look
+	// harmless on their own ("d/b -> ../..", "a -> d/b/../..") used to let
+	// later entries ("a/x") be written outside the site.
+	var links []pendingLink
 
 	for {
 		hdr, err := tr.Next()
@@ -9868,12 +11670,32 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 			files++
 
 		case strings.HasPrefix(name, "certs/"):
-			dst, err := safeJoin(certDir, strings.TrimPrefix(name, "certs/"))
+			rel := strings.TrimPrefix(name, "certs/")
+			dst, err := safeJoin(certDir, rel)
 			if err != nil {
 				skipped = append(skipped, name)
 				continue
 			}
-			if err := writeStreamAtomic(dst, tr, fs.FileMode(hdr.Mode)&0o777); err != nil {
+			relPath, err := filepath.Rel(certDir, dst)
+			if err != nil || relPath == "." {
+				skipped = append(skipped, name)
+				continue
+			}
+			if certRoot == nil {
+				if err := os.MkdirAll(certDir, 0o700); err != nil {
+					return report, err
+				}
+				if certRoot, err = os.OpenRoot(certDir); err != nil {
+					return report, err
+				}
+			}
+			if why := symlinkComponent(certRoot, relPath); why != "" {
+				s.log.Warnf("restore: %s skipped: %s", name, why)
+				skipped = append(skipped, name)
+				continue
+			}
+			// Certificates and keys stay private whatever the archive says.
+			if err := writeStreamInRoot(certRoot, relPath, tr, 0o600); err != nil {
 				return report, err
 			}
 			files++
@@ -9899,34 +11721,43 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 					return report, fmt.Errorf("site %s: %w", siteName, err)
 				}
 				staged[siteName] = st
+				if st.rootDir, err = os.OpenRoot(st.dir); err != nil {
+					return report, fmt.Errorf("site %s: %w", siteName, err)
+				}
 			}
 			dst, err := safeJoin(st.dir, rel)
 			if err != nil {
 				skipped = append(skipped, name)
 				continue
 			}
+			relPath, err := filepath.Rel(st.dir, dst)
+			if err != nil || relPath == "." {
+				skipped = append(skipped, name)
+				continue
+			}
+			// All writes go through os.Root: no path can leave st.dir, even
+			// through a symlink that already exists in it.
 			switch hdr.Typeflag {
 			case tar.TypeDir:
-				if err := os.MkdirAll(dst, fs.FileMode(hdr.Mode)&0o777|0o700); err != nil {
+				// No group/world write bits even when the process runs with umask 0,
+				// and chmod because MkdirAll leaves the mode of an existing directory.
+				mode := fs.FileMode(hdr.Mode)&0o777&^0o022 | 0o700
+				if err := st.rootDir.MkdirAll(relPath, mode); err != nil {
+					return report, err
+				}
+				if err := st.rootDir.Chmod(relPath, mode); err != nil {
 					return report, err
 				}
 			case tar.TypeSymlink:
-				// Recreate links that stay inside the site; others are skipped.
 				target := hdr.Linkname
 				resolved := filepath.Clean(filepath.Join(filepath.Dir(dst), target))
 				if target == "" || filepath.IsAbs(target) || !pathInside(st.dir, resolved) {
 					skipped = append(skipped, name)
 					continue
 				}
-				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-					return report, err
-				}
-				if err := os.Symlink(target, dst); err != nil {
-					return report, err
-				}
-				files++
+				links = append(links, pendingLink{st: st, rel: relPath, target: target, name: name})
 			default:
-				if err := writeStreamAtomic(dst, tr, fs.FileMode(hdr.Mode)&0o777); err != nil {
+				if err := writeStreamInRoot(st.rootDir, relPath, tr, fs.FileMode(hdr.Mode)&0o777&^0o022); err != nil {
 					return report, err
 				}
 				files++
@@ -9939,6 +11770,10 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 			skipped = append(skipped, name)
 		}
 	}
+
+	made, bad := createRestoredLinks(links)
+	files += made
+	skipped = append(skipped, bad...)
 
 	report["files"] = files
 	if len(skipped) > 0 {
@@ -9958,7 +11793,7 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 		for n := range staged {
 			names = append(names, n)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		restored := []string{}
 		var failed []string
 		for _, n := range names {
@@ -9976,12 +11811,120 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]inter
 	return report, nil
 }
 
+// symlinkComponent returns a reason if any component of rel inside root is a
+// symlink (or cannot be checked), "" if the path is safe to write. os.Root
+// already keeps writes inside root, but a link to another directory inside
+// certs would still redirect a restored file there.
+func symlinkComponent(root *os.Root, rel string) string {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i := range parts {
+		p := filepath.Join(parts[:i+1]...)
+		fi, err := root.Lstat(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return "" // the rest does not exist yet
+			}
+			return fmt.Sprintf("cannot check %s: %v", p, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Sprintf("%s is a symlink", p)
+		}
+	}
+	return ""
+}
+
 // stagedRestore is one site's content being unpacked next to its live root.
 type stagedRestore struct {
-	root    string // site root from the config (absolute)
-	target  string // what gets replaced: the resolved root for plain directories
-	dir     string // directory being filled from the archive
-	managed bool   // root is a release symlink (or copy) managed by webhost
+	root    string   // site root from the config (absolute)
+	target  string   // what gets replaced: the resolved root for plain directories
+	dir     string   // directory being filled from the archive
+	rootDir *os.Root // dir opened as an os.Root; every write goes through it
+	managed bool     // root is a release symlink (or copy) managed by webhost
+}
+
+func (st *stagedRestore) close() {
+	if st.rootDir != nil {
+		_ = st.rootDir.Close()
+		st.rootDir = nil
+	}
+}
+
+// pendingLink is a symlink from the archive, created after all files.
+type pendingLink struct {
+	st          *stagedRestore
+	rel, target string
+	name        string // archive entry name, for the report
+}
+
+// createRestoredLinks creates the archive's symlinks and then removes every
+// link that, resolved on disk, does not stay inside its site (or dangles).
+// It returns how many links remain and the names of those skipped.
+func createRestoredLinks(links []pendingLink) (made int, skipped []string) {
+	var created []pendingLink
+	for _, l := range links {
+		if err := l.st.rootDir.MkdirAll(filepath.Dir(l.rel), 0o755); err != nil {
+			skipped = append(skipped, l.name)
+			continue
+		}
+		if err := l.st.rootDir.Symlink(l.target, l.rel); err != nil {
+			skipped = append(skipped, l.name) // e.g. a directory of that name exists
+			continue
+		}
+		created = append(created, l)
+	}
+	// Removing one link can only make others dangle, never escape, but
+	// repeat until nothing changes to be sure.
+	for changed := true; changed; {
+		changed = false
+		kept := created[:0]
+		for _, l := range created {
+			top, err := filepath.EvalSymlinks(l.st.dir)
+			real, rerr := filepath.EvalSymlinks(filepath.Join(l.st.dir, l.rel))
+			if err != nil || rerr != nil || (real != top && !pathInside(top, real)) {
+				_ = l.st.rootDir.Remove(l.rel)
+				skipped = append(skipped, l.name)
+				changed = true
+				continue
+			}
+			kept = append(kept, l)
+		}
+		created = kept
+	}
+	return len(created), skipped
+}
+
+// writeStreamInRoot is writeStreamAtomic confined to an os.Root: the file is
+// written to a temporary name next to rel and renamed into place.
+func writeStreamInRoot(root *os.Root, rel string, r io.Reader, mode fs.FileMode) error {
+	if mode == 0 {
+		mode = 0o644
+	}
+	dir := filepath.Dir(rel)
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, ".restore-"+randomID())
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, r)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Chmod(tmp, mode)
+	}
+	if err == nil {
+		if runtime.GOOS == "windows" {
+			_ = root.Remove(rel)
+		}
+		err = root.Rename(tmp, rel)
+	}
+	if err != nil {
+		_ = root.Remove(tmp)
+	}
+	return err
 }
 
 func newStagedRestore(root string) (*stagedRestore, error) {
@@ -10129,10 +12072,10 @@ func (p *managedProc) setState(state, errMsg string) {
 	p.mu.Unlock()
 }
 
-func (p *managedProc) snapshot() map[string]interface{} {
+func (p *managedProc) snapshot() map[string]any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m := map[string]interface{}{
+	m := map[string]any{
 		"name":    p.cfg.Name,
 		"command": p.cfg.Command,
 		"state":   p.state,
@@ -10532,15 +12475,15 @@ func (sup *supervisor) restart(ctx context.Context, name string) error {
 }
 
 // snapshot returns the state of the processes for the Admin API.
-func (sup *supervisor) snapshot() []map[string]interface{} {
+func (sup *supervisor) snapshot() []map[string]any {
 	sup.mu.RLock()
 	defer sup.mu.RUnlock()
-	out := make([]map[string]interface{}, 0, len(sup.procs))
+	out := make([]map[string]any, 0, len(sup.procs))
 	for _, p := range sup.procs {
 		out = append(out, p.snapshot())
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i]["name"].(string) < out[j]["name"].(string)
+	slices.SortFunc(out, func(a, b map[string]any) int {
+		return strings.Compare(a["name"].(string), b["name"].(string))
 	})
 	return out
 }
@@ -10696,7 +12639,7 @@ func (ix *dbIndex) lookup(v string) []string {
 	for id := range set {
 		out = append(out, id)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -10892,9 +12835,7 @@ func (db *DB) readSnapshotStream(r io.Reader) error {
 	db.colls = map[string]*dbCollection{}
 	for name, docs := range snap.Data {
 		c := newDBCollection(name)
-		for id, doc := range docs {
-			c.docs[id] = doc
-		}
+		maps.Copy(c.docs, docs)
 		db.colls[name] = c
 	}
 	for name, idxs := range snap.Indexes {
@@ -11130,7 +13071,7 @@ func (db *DB) validateOps(ops []dbOp) error {
 }
 
 // Put adds the document to the transaction. An empty id is generated automatically.
-func (tx *dbTx) Put(coll, id string, v interface{}) string {
+func (tx *dbTx) Put(coll, id string, v any) string {
 	if tx.err != nil {
 		return id
 	}
@@ -11155,7 +13096,7 @@ func (tx *dbTx) Delete(coll, id string) {
 }
 
 // Put is shorthand for a transaction with a single insert.
-func (db *DB) Put(coll, id string, v interface{}) (string, error) {
+func (db *DB) Put(coll, id string, v any) (string, error) {
 	var out string
 	err := db.Tx(func(tx *dbTx) error {
 		out = tx.Put(coll, id, v)
@@ -11175,7 +13116,7 @@ func (db *DB) Delete(coll, id string) error {
 var errDBNotFound = errors.New("document not found")
 
 // Get decodes the document into out.
-func (db *DB) Get(coll, id string, out interface{}) error {
+func (db *DB) Get(coll, id string, out any) error {
 	raw, err := db.GetRaw(coll, id)
 	if err != nil {
 		return err
@@ -11233,7 +13174,7 @@ func (db *DB) EnsureIndex(coll, field string, unique bool) error {
 	for id := range c.docs {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids) // deterministic order – reproducible errors
+	slices.Sort(ids) // deterministic order – reproducible errors
 	for _, id := range ids {
 		if err := ix.add(id, c.docs[id]); err != nil {
 			return fmt.Errorf("building index %s.%s: %w", coll, field, err)
@@ -11328,21 +13269,21 @@ func (db *DB) Find(coll string, q dbQuery) []dbResult {
 	}
 
 	sortField := q.SortBy
-	sort.SliceStable(out, func(i, j int) bool {
+	slices.SortStableFunc(out, func(x, y dbResult) int {
 		var a, b string
 		if sortField == "" {
-			a, b = out[i].ID, out[j].ID
+			a, b = x.ID, y.ID
 		} else {
-			a, _ = docField(out[i].Doc, sortField)
-			b, _ = docField(out[j].Doc, sortField)
+			a, _ = docField(x.Doc, sortField)
+			b, _ = docField(y.Doc, sortField)
 			if a == b {
-				a, b = out[i].ID, out[j].ID
+				a, b = x.ID, y.ID
 			}
 		}
 		if q.Desc {
-			return a > b
+			return strings.Compare(b, a)
 		}
-		return a < b
+		return strings.Compare(a, b)
 	})
 
 	if q.Offset > 0 {
@@ -11374,12 +13315,12 @@ func docField(doc json.RawMessage, path string) (string, bool) {
 	if len(doc) == 0 || path == "" {
 		return "", false
 	}
-	var cur interface{}
+	var cur any
 	if err := json.Unmarshal(doc, &cur); err != nil {
 		return "", false
 	}
-	for _, part := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]interface{})
+	for part := range strings.SplitSeq(path, ".") {
+		m, ok := cur.(map[string]any)
 		if !ok {
 			return "", false
 		}
@@ -11518,16 +13459,14 @@ func (db *DB) writeSnapshotLocked(w io.Writer) error {
 	}
 	for name, c := range db.colls {
 		docs := make(map[string]json.RawMessage, len(c.docs))
-		for id, d := range c.docs {
-			docs[id] = d
-		}
+		maps.Copy(docs, c.docs)
 		snap.Data[name] = docs
 		if len(c.idx) > 0 {
 			fields := make([]string, 0, len(c.idx))
 			for f := range c.idx {
 				fields = append(fields, f)
 			}
-			sort.Strings(fields)
+			slices.Sort(fields)
 			for _, f := range fields {
 				snap.Indexes[name] = append(snap.Indexes[name],
 					snapshotIndex{Field: f, Unique: c.idx[f].unique})
@@ -11571,7 +13510,7 @@ func (db *DB) Restore(r io.Reader) error {
 }
 
 // Stats is a summary for /metrics and the Admin API.
-func (db *DB) Stats() map[string]interface{} {
+func (db *DB) Stats() map[string]any {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	colls := map[string]int{}
@@ -11580,7 +13519,7 @@ func (db *DB) Stats() map[string]interface{} {
 		colls[name] = len(c.docs)
 		indexes += len(c.idx)
 	}
-	return map[string]interface{}{
+	return map[string]any{
 		"collections":     colls,
 		"documents_total": db.countDocs(),
 		"indexes":         indexes,
@@ -11707,8 +13646,16 @@ func findSystemGo() string {
 	return ""
 }
 
-// goVersionFallback is used when go.dev cannot say which version is current.
-const goVersionFallback = "go1.25.1"
+// goVersionFallback is used when go.dev cannot say which version is current:
+// the release this binary was built with (a hard-coded version went out of
+// support), or "" for a development build.
+func goVersionFallback() string {
+	v := runtime.Version()
+	if strings.HasPrefix(v, "go1.") && !strings.ContainsAny(v, " +") {
+		return v
+	}
+	return ""
+}
 
 // Where official Go releases are listed and downloaded (variables for tests).
 var (
@@ -11728,11 +13675,11 @@ type goArchive struct {
 func latestGoVersion(client *http.Client) string {
 	b, err := fetchSmall(client, goVersionURL, 256)
 	if err != nil {
-		return goVersionFallback
+		return goVersionFallback()
 	}
 	line := strings.TrimSpace(strings.SplitN(b, "\n", 2)[0])
 	if !strings.HasPrefix(line, "go1.") {
-		return goVersionFallback
+		return goVersionFallback()
 	}
 	return line
 }
@@ -11754,6 +13701,9 @@ func goArchiveFor(client *http.Client, goos, goarch string) (*goArchive, error) 
 		arch = "armv6l" // the name go.dev uses for 32-bit ARM
 	}
 	ver := latestGoVersion(client)
+	if ver == "" {
+		return nil, fmt.Errorf("cannot tell the current Go version (release list: %v)", ierr)
+	}
 	name := fmt.Sprintf("%s.%s-%s.%s", ver, goos, arch, ext)
 	b, err := fetchSmall(client, goDownloadBaseURL+name+".sha256", 256)
 	if err != nil {
@@ -12003,7 +13953,7 @@ func ensureGoToolchain(allowDownload bool) (*goToolchain, error) {
 		return tc, nil
 	}
 	if !allowDownload {
-		return nil, errors.New("Go compiler not found; drop -no-download to fetch a temporary copy")
+		return nil, errors.New("go compiler not found; drop -no-download to fetch a temporary copy")
 	}
 	fmt.Fprintln(os.Stderr, "  Go compiler not found on system — using a temporary copy")
 	return downloadGoToolchain()
@@ -12033,8 +13983,7 @@ func hostRootsPEM() []byte {
 			continue
 		}
 		// Check that these are genuine certificates.
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM(b) && len(pool.Subjects()) > 0 {
+		if countPEMCerts(b) > 0 {
 			return b
 		}
 	}
@@ -12131,10 +14080,8 @@ func cmdBuild(args []string) error {
 		if pemBytes := hostRootsPEM(); len(pemBytes) > 0 {
 			enc, err := encodeBakedRoots(pemBytes)
 			if err == nil {
-				pool := x509.NewCertPool()
-				pool.AppendCertsFromPEM(pemBytes)
 				fmt.Fprintf(os.Stderr, "  baking this machine's root certificates: %d certs, %s compressed\n",
-					len(pool.Subjects()), humanBytes(int64(len(enc))))
+					countPEMCerts(pemBytes), humanBytes(int64(len(enc))))
 				bakedRootsSrc = "package main\n\nfunc init() { bakedRoots = " + strconv.Quote(enc) + " }\n"
 			}
 		} else {
@@ -12298,8 +14245,8 @@ func cmdRoots(args []string) error {
 		if err != nil {
 			return err
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(b) || len(pool.Subjects()) == 0 {
+		nCerts := countPEMCerts(b)
+		if nCerts == 0 {
 			return fmt.Errorf("no parseable PEM certificates in %s", *importPath)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -12308,21 +14255,17 @@ func cmdRoots(args []string) error {
 		if err := os.WriteFile(dst, b, 0o644); err != nil {
 			return err
 		}
-		fmt.Printf("imported certificates: %d\nfile: %s\n", len(pool.Subjects()), dst)
+		fmt.Printf("imported certificates: %d\nfile: %s\n", nCerts, dst)
 		return nil
 	}
 
 	if b, err := os.ReadFile(dst); err == nil {
 		extraRootsPath.Store(dst)
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(b)
-		fmt.Printf("imported bundle: %s (%d certificates)\n", dst, len(pool.Subjects()))
+		fmt.Printf("imported bundle: %s (%d certificates)\n", dst, countPEMCerts(b))
 	}
 	if bakedRoots != "" {
 		if pemBytes, err := decodeBakedRoots(bakedRoots); err == nil {
-			pool := x509.NewCertPool()
-			pool.AppendCertsFromPEM(pemBytes)
-			fmt.Printf("baked in at build time: %d certificates\n", len(pool.Subjects()))
+			fmt.Printf("baked in at build time: %d certificates\n", countPEMCerts(pemBytes))
 		}
 	}
 	pool, from, err := rootPool()
