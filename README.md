@@ -2,7 +2,10 @@
 
 **Universal single-file Go website hosting server** (stdlib only, no module deps).
 
-**Download prebuilt binaries (Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD):** [Latest Release (v1.2.3)](https://github.com/supersfera-online/supersfera-webhost/releases/latest)
+**Download prebuilt binaries (Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD):** 
+[Latest Release (v1.2.3)](https://github.com/supersfera-online/supersfera-webhost/releases/latest)
+
+
 
 ## Build (Linux)
 
