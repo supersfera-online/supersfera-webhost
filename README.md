@@ -118,4 +118,4 @@ Backups (`webhost backup create`, `POST /api/v1/backups`) contain `config.json`,
 
 Apache License 2.0. See [LICENSE](LICENSE).
 
-Copyright 2026 supersfera
+Copyright 2026 SuperSfera LLC
