@@ -1,10 +1,10 @@
-# webhost 1.2.3
+# webhost 2.0.0
 
 **Universal single-file Go website hosting server** (stdlib only, no module deps).
 
 **Download prebuilt binaries (Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD):** 
 
-[Latest Release (v1.2.3)](https://github.com/supersfera-online/supersfera-webhost/releases/latest)
+[Latest Release (v2.0.0)](https://github.com/supersfera-online/supersfera-webhost/releases/latest)
 
 
 
