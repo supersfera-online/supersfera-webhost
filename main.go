@@ -7,6 +7,10 @@
 
 // webhost is a universal production web server for hosting websites, ready out of the box.
 //
+// Since 2.0 one start (a double click) gives a complete site: pages and a blog
+// edited in the browser, a control panel, data tables with SQL, mailboxes
+// (SMTP, IMAP, web mail), forms, visitor accounts, statistics, HTTPS, backups.
+//
 // ONE file, zero external dependencies (stdlib only), without go.mod.
 //
 // Three ways to start it:
@@ -120,9 +124,28 @@ import (
 	_ "time/tzdata"
 )
 
+import (
+	"encoding/csv"
+	"html"
+	"html/template"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"math"
+	"mime/multipart"
+	"mime/quotedprintable"
+	netmail "net/mail"
+	"regexp"
+	"runtime/debug"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
 const (
 	appName = "webhost"
-	version = "1.2.3"
+	version = "2.0.0"
 )
 
 // ============================================================================
@@ -210,8 +233,7 @@ type MailConfig struct {
 	TimeoutSec int `json:"timeout_sec,omitempty"`
 }
 
-// BackupConfig: scheduled backups of the configuration, certificates, keys
-// and the embedded database; site files only with include_sites: true.
+// BackupConfig: scheduled full backups.
 type BackupConfig struct {
 	Enabled bool   `json:"enabled"`
 	Dir     string `json:"dir,omitempty"`  // where to store; empty: <data dir>/backups
@@ -594,48 +616,13 @@ func parseConfig(b []byte, path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	cfg.path = path
-	if err := inheritSiteSecurity(b, cfg); err != nil {
+	if err := mergeSiteBlocks(b, cfg); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// inheritSiteSecurity makes a site's own "security" block override
-// "defaults"."security" field by field. json.Unmarshal allocates a new
-// zero-valued SecurityConfig for a non-nil pointer, so a site that set only
-// one field used to lose every default, and "block_dotfiles": true from the
-// defaults silently became false (.env and .git were served). Fields the site
-// does not mention now keep the defaults; an explicit false is kept.
-func inheritSiteSecurity(b []byte, cfg *Config) error {
-	var top struct {
-		Sites []map[string]json.RawMessage `json:"sites"`
-	}
-	if err := json.Unmarshal(b, &top); err != nil {
-		return err // already reported by the main decode
-	}
-	for i, raw := range top.Sites {
-		if i >= len(cfg.Sites) || cfg.Sites[i] == nil {
-			break
-		}
-		var sec json.RawMessage
-		for k, v := range raw {
-			if strings.EqualFold(k, "security") {
-				sec = v
-			}
-		}
-		if len(sec) == 0 || string(bytes.TrimSpace(sec)) == "null" {
-			continue // no block of its own: normalize copies the defaults
-		}
-		merged := cfg.Defaults.Security
-		if err := json.Unmarshal(sec, &merged); err != nil {
-			return fmt.Errorf("sites[%d].security: %w", i, err)
-		}
-		cfg.Sites[i].Security = &merged
-	}
-	return nil
 }
 
 func saveConfig(cfg *Config, path string) error {
@@ -889,6 +876,13 @@ func (c *Config) normalize() error {
 			s.Type = "static"
 		}
 		switch s.Type {
+		case "cms":
+			if s.Root == "" {
+				s.Root = filepath.Join(c.DataDir, "sites", "default", "current")
+			}
+			if len(s.Index) == 0 {
+				s.Index = []string{"index.html", "index.htm"}
+			}
 		case "static", "spa":
 			if s.Root == "" {
 				return fmt.Errorf("site %s: root is not set", s.Name)
@@ -953,23 +947,18 @@ func (c *Config) normalize() error {
 		if s.Auth.Realm == "" {
 			s.Auth.Realm = "Restricted"
 		}
+		for _, addr := range append(slices.Clone(s.ACL.Allow), s.ACL.Deny...) {
+			if len(parseCIDRs([]string{addr})) != 1 {
+				return fmt.Errorf("site %s: acl: %q is not an address or a network", s.Name, addr)
+			}
+		}
 		if s.Auth.Enabled {
 			if len(s.Auth.Users) == 0 {
-				return fmt.Errorf("site %s: auth.enabled is true but auth.users is empty, so nobody could log in (add a user, or set auth.enabled to false)", s.Name)
+				return fmt.Errorf("site %s: auth.enabled is set, but auth.users is empty: the site would be open to everyone", s.Name)
 			}
 			for user, hash := range s.Auth.Users {
 				if _, _, _, err := parsePasswordHash(hash); err != nil {
 					return fmt.Errorf("site %s: auth.users[%q]: %v (generate one with: webhost hash)", s.Name, user, err)
-				}
-			}
-		}
-		for _, l := range []struct {
-			key  string
-			list []string
-		}{{"allow", s.ACL.Allow}, {"deny", s.ACL.Deny}} {
-			for j, entry := range l.list {
-				if !validCIDREntry(entry) {
-					return fmt.Errorf("site %s: acl.%s[%d]: invalid IP address or CIDR %q", s.Name, l.key, j, entry)
 				}
 			}
 		}
@@ -1356,20 +1345,6 @@ func parseCIDRs(list []string) []netip.Prefix {
 		}
 	}
 	return out
-}
-
-// validCIDREntry reports whether parseCIDRs would keep the entry: a single
-// IP address or a CIDR prefix. Invalid entries used to be dropped silently.
-func validCIDREntry(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	if !strings.Contains(s, "/") {
-		return parseAddr(s).IsValid()
-	}
-	_, err := parsePrefix(s)
-	return err == nil
 }
 
 func ipInAny(ip netip.Addr, nets []netip.Prefix) bool {
@@ -2006,6 +1981,7 @@ type certManager struct {
 	// per random subdomain). nil = allow all.
 	allowHost   func(host string) (mintAs string, ok bool)
 	renewCancel context.CancelFunc
+	acmeNote    sync.Map // domain -> last certificate error, shown in the panel
 }
 
 func validSNIHost(h string) bool {
@@ -3129,8 +3105,10 @@ func (cm *certManager) ensureACME(ctx context.Context, domain string) {
 	c, err := cm.acme.obtain(ctx, []string{domain}, replaces)
 	if err != nil {
 		cm.log.Errorf("acme: %s: %v", domain, err)
+		cm.acmeNote.Store(domain, err.Error())
 		return
 	}
+	cm.acmeNote.Delete(domain)
 	cm.store(domain, c)
 }
 
@@ -3315,10 +3293,6 @@ func writeFCGIRequest(conn net.Conn, reqID uint16, params map[string]string, bod
 				break
 			}
 			if err != nil {
-				// Body could not be read (e.g. over limits.max_body_bytes_mb).
-				// PHP-FPM answers only after the whole stdin, so without closing
-				// the connection the response reader would wait for the timeout.
-				_ = conn.Close()
 				return err
 			}
 		}
@@ -4256,18 +4230,10 @@ func (rs *runtimeSite) withRateLimit(next http.Handler) http.Handler {
 }
 
 func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
-	// Fail closed: an allow list that was written but parsed to nothing (every
-	// entry invalid, possible only if the site was built without validation)
-	// must not turn into "allow everyone".
-	allowBroken := len(rs.cfg.ACL.Allow) > 0 && len(rs.allow) == 0
-	if len(rs.allow) == 0 && len(rs.deny) == 0 && !allowBroken {
+	if len(rs.allow) == 0 && len(rs.deny) == 0 {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if allowBroken {
-			rs.serveError(w, r, http.StatusForbidden, "Access denied")
-			return
-		}
 		ip := clientIP(r)
 		if ipInAny(ip, rs.deny) {
 			rs.serveError(w, r, http.StatusForbidden, "Access denied")
@@ -4283,43 +4249,28 @@ func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
 
 func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 	a := rs.cfg.Auth
-	if !a.Enabled {
+	if !a.Enabled || len(a.Users) == 0 {
 		return next
-	}
-	if len(a.Users) == 0 {
-		// Fail closed: auth is on but no user can log in. Such a config is
-		// refused by normalize; if a site is built without it, deny everyone
-		// instead of letting everyone in.
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "private, no-store")
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q, charset=\"UTF-8\"", a.Realm))
-			rs.serveError(w, r, http.StatusUnauthorized, "Authorization required")
-		})
 	}
 	split := ""
 	if rs.cfg.Type == "fastcgi" {
 		split = strings.ToLower(rs.cfg.FastCGI.SplitPath)
 	}
-	// With partial protection the path may be read differently from
-	// path.Clean: a proxy upstream (Java drops ";params", IIS treats "\" as
-	// "/"), and on Windows the file system treats "\" as a separator too, so
-	// "/\\admin/x" reached a protected "admin" folder of a static site.
-	pathCheck := len(rs.authPaths) > 0
+	// On a proxy site with partial protection the path is interpreted a second
+	// time by the upstream, which may read it differently from path.Clean.
+	upstreamCheck := rs.cfg.Type == "proxy" && len(rs.authPaths) > 0
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		protected := len(rs.authPaths) == 0
 		// Compare the cleaned path in lower case: otherwise "/./admin",
 		// "//admin" or "/ADMIN" (on a case-insensitive file system) bypass the protection.
 		cleanPath := strings.ToLower(path.Clean("/" + r.URL.Path))
 		candidates := authCandidatePaths(cleanPath, split)
-		if pathCheck {
+		if upstreamCheck {
 			if hasEncodedPathSeparator(r.URL.Path) {
 				rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
 				return
 			}
 			candidates = append(candidates, upstreamAuthPath(r.URL.Path))
-			// Windows also ignores trailing dots and spaces in a path segment
-			// ("/admin." and "/admin " open "admin"), so match that form too.
-			candidates = append(candidates, windowsAuthPath(r.URL.Path))
 		}
 		for _, candidate := range candidates {
 			for _, p := range rs.authPaths {
@@ -4337,11 +4288,6 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Responses of protected paths must not be stored by shared caches
-		// (CDN, caching proxy): static files otherwise carry
-		// "Cache-Control: public". The wrapper also overrides whatever the
-		// handler, the upstream or a custom header sets later.
-		w = &privateCacheWriter{ResponseWriter: w}
 		user, pass, ok := r.BasicAuth()
 		if ok {
 			hash, found := a.Users[user]
@@ -4349,6 +4295,7 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 				hash = dummyPasswordHash() // equalise timing: no user enumeration
 			}
 			if basicAuthVerifier().verify(r.Context(), user, pass, hash) && found {
+				w.Header().Set("Cache-Control", "private, no-cache")
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -4356,66 +4303,6 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q, charset=\"UTF-8\"", a.Realm))
 		rs.serveError(w, r, http.StatusUnauthorized, "Authorization required")
 	})
-}
-
-// privateCacheWriter forces "Cache-Control: private, no-store" and
-// "Vary: Authorization" on responses to authenticated requests.
-type privateCacheWriter struct {
-	http.ResponseWriter
-	wrote bool
-}
-
-func (p *privateCacheWriter) fix() {
-	if p.wrote {
-		return
-	}
-	p.wrote = true
-	h := p.Header()
-	h.Set("Cache-Control", "private, no-store")
-	h.Del("Expires") // an expiry date would let a cache keep the response anyway
-	h.Add("Vary", "Authorization")
-}
-
-func (p *privateCacheWriter) WriteHeader(code int) {
-	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
-		p.ResponseWriter.WriteHeader(code)
-		return
-	}
-	p.fix()
-	p.ResponseWriter.WriteHeader(code)
-}
-
-func (p *privateCacheWriter) Write(b []byte) (int, error) {
-	p.fix()
-	return p.ResponseWriter.Write(b)
-}
-
-func (p *privateCacheWriter) Flush() {
-	p.fix()
-	if f, ok := p.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	} else {
-		_ = http.NewResponseController(p.ResponseWriter).Flush()
-	}
-}
-
-func (p *privateCacheWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(p.ResponseWriter).Hijack()
-}
-
-func (p *privateCacheWriter) Unwrap() http.ResponseWriter { return p.ResponseWriter }
-
-// windowsAuthPath is the path as the Windows file system resolves it: "\\" is
-// a separator and trailing dots and spaces of a segment are ignored.
-func windowsAuthPath(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	segs := strings.Split(p, "/")
-	for i, seg := range segs {
-		if t := strings.TrimRight(seg, ". "); t != "" {
-			segs[i] = t
-		}
-	}
-	return strings.ToLower(path.Clean("/" + strings.Join(segs, "/")))
 }
 
 // upstreamAuthPath is the path as common upstream servers resolve it, for
@@ -4658,6 +4545,8 @@ func (rs *runtimeSite) withCompression(next http.Handler) http.Handler {
 
 func (rs *runtimeSite) serveContent(w http.ResponseWriter, r *http.Request) {
 	switch rs.cfg.Type {
+	case "cms":
+		rs.srv.app.serve(rs, w, r)
 	case "proxy":
 		rs.serveProxy(w, r)
 	case "fastcgi":
@@ -5253,7 +5142,7 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scriptName, pathInfo := upath, ""
-	if idx := strings.Index(strings.ToLower(upath), split+"/"); idx >= 0 {
+	if idx := indexFoldASCII(upath, split+"/"); idx >= 0 {
 		scriptName = upath[:idx+len(split)]
 		pathInfo = upath[idx+len(split):]
 	}
@@ -5304,14 +5193,6 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 	params := fcgiParamsFor(r, scriptFile, scriptName, pathInfo, rs.root, cfg.Params, listen)
 	if err := serveFastCGI(w, r, cfg.Address, params, time.Duration(cfg.TimeoutSec)*time.Second); err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			// The body went over limits.max_body_bytes_mb while it was sent to
-			// PHP-FPM: that is the client's fault, not a backend failure.
-			if !responseStarted(w) {
-				rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
-			}
-			return
-		}
 		rs.srv.log.Errorf("site %s: fastcgi: %v", rs.cfg.Name, err)
 		if !responseStarted(w) {
 			rs.serveError(w, r, http.StatusBadGateway, "Application handler error")
@@ -5448,6 +5329,7 @@ type Server struct {
 	sched   *scheduler
 	sup     *supervisor
 	mail    *mailer
+	app     *siteApp
 
 	httpAddr  string
 	httpsAddr string
@@ -5484,7 +5366,7 @@ func newServer(cfgPath string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	lg := newLoggerFormat(cfg.Log.Level, cfg.Log.SystemFormat, io.MultiWriter(os.Stdout, errW))
+	lg := newLoggerFormat(cfg.Log.Level, cfg.Log.SystemFormat, io.MultiWriter(consoleLog(), errW))
 	// Before anything asks rootPool (proxy transports, ACME): it is computed
 	// once, and imported roots set only in Run arrived too late.
 	extraRootsPath.Store(filepath.Join(cfg.DataDir, "certs", "roots.pem"))
@@ -5548,6 +5430,10 @@ func newServer(cfgPath string) (*Server, error) {
 	s.sched = newScheduler(s)
 	s.sup = newSupervisor(s)
 	s.mail = newMailer(s)
+	if s.app, err = newSiteApp(s); err != nil {
+		cancel()
+		return nil, err
+	}
 	st, err := s.buildRuntime(cfg, ctx)
 	if err != nil {
 		cancel()
@@ -5646,6 +5532,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.metrics.observe(siteName, r.Method, rw.status, rw.size, r.ContentLength, dur)
 	}()
 
+	if runtime.GOOS == "windows" && rs != nil && rs.cfg.Type != "proxy" && strings.ContainsAny(r.URL.Path, "\\:") {
+		http.Error(rw, "400 Bad Request", http.StatusBadRequest)
+		return
+	}
 	if rs == nil {
 		http.Error(rw, "404 — no site configured for this domain", http.StatusNotFound)
 		return
@@ -5905,6 +5795,11 @@ func (s *Server) shouldRedirectToHTTPS(r *http.Request) bool {
 		return true
 	}
 	if rs := st.match(host); rs != nil && !rs.cfg.TLS.Enabled {
+		return false
+	}
+	// Without a publicly trusted certificate the visitor would get a browser
+	// warning instead of the site.
+	if rs := st.match(host); rs != nil && rs.cfg.Type == "cms" && !s.certs.hasTrusted(host) {
 		return false
 	}
 	return requestScheme(r, st.trusted) != "https"
@@ -6411,9 +6306,13 @@ func (s *Server) Run() error {
 	s.sched.load(cfg)
 	go s.sched.run(s.ctx)
 	s.mail.start(s.ctx, cfg)
+	s.app.start(s.ctx)
 	s.sup.start(s.ctx, cfg)
 
-	s.printBanner()
+	if !oneClickStart {
+		s.printBanner()
+	}
+	s.app.welcome()
 	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		s.log.Warnf("running as root: cron jobs and supervised processes run as root too; " +
 			"\"webhost service -install\" sets up an unprivileged \"" + appName + "\" user")
@@ -6422,6 +6321,10 @@ func (s *Server) Run() error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-s.app.quit // the "Stop" button in the panel
+		sig <- syscall.SIGTERM
+	}()
 	for {
 		sg := <-sig
 		if sg == syscall.SIGHUP {
@@ -6448,6 +6351,7 @@ func (s *Server) Run() error {
 	s.cancel()
 	// External processes are stopped gracefully, before the logs are closed:
 	// their last lines should still reach the log.
+	s.app.stop()
 	s.sup.stopAll()
 	wg.Wait()
 	for _, c := range s.closers {
@@ -6550,6 +6454,13 @@ func (s *Server) Reload() error {
 	}
 	s.reloads.Add(1)
 	s.log.Infof("configuration reloaded: %d site(s)", len(cfg.Sites))
+	if cfg.ACME.Enabled && s.certs.acme == nil {
+		if ac, err := newACMEClient(s.certs, cfg.ACME, s.log); err != nil {
+			s.log.Errorf("acme: initialization failed: %v", err)
+		} else {
+			s.certs.acme = ac
+		}
+	}
 	if s.certs.acme != nil {
 		s.certs.startRenewal(s.ctx, s.acmeDomains())
 	}
@@ -6631,10 +6542,7 @@ func (s *Server) adminHandler() http.Handler {
 		writeJSON(w, http.StatusOK, s.sup.snapshot())
 	}))
 	mux.HandleFunc("POST /api/v1/processes/{name}/restart", s.requireToken(s.handleProcessAction))
-	// The HTML shell of the panel holds no data and needs no token, so a plain
-	// browser can open it; it asks for the token and sends it as a Bearer
-	// header to /api/v1/*. Every API route and /metrics stay token-only.
-	mux.HandleFunc("GET /{$}", s.handleDashboard)
+	mux.HandleFunc("GET /{$}", s.requireToken(s.handleDashboard))
 	// Anything the mux cannot route (unknown path → 404, wrong method → 405
 	// with Allow) still needs the token first, so the API layout stays private.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6802,18 +6710,8 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		withSites := s.getConfig().Backup.IncludeSites
-		contents := "config, certificates and database"
-		if withSites {
-			contents += ", site files"
-		} else {
-			contents += "; site files are NOT included (set backup.include_sites to true to include them)"
-		}
-		s.log.Infof("backup created via Admin API: %s (%s)", file, contents)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"name": filepath.Base(file), "file": file,
-			"with_sites": withSites, "contents": contents,
-		})
+		s.log.Infof("backup created via Admin API: %s", file)
+		writeJSON(w, http.StatusOK, map[string]string{"name": filepath.Base(file), "file": file})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
 	}
@@ -6871,6 +6769,7 @@ func (s *Server) handleBackupAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, report)
 			return
 		}
+		s.app.afterRestore()
 		if _, ok := report["config"]; ok {
 			if err := s.Reload(); err != nil {
 				report["reload_error"] = err.Error()
@@ -7477,110 +7376,59 @@ func pruneReleases(rels string, keep int) {
 	}
 	sortReleases(dirs)
 	for i, d := range dirs {
-		if i >= keep {
+		if i >= keep && !releaseInUse(rels, d) {
 			_ = os.RemoveAll(filepath.Join(rels, d))
 		}
 	}
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	// Static shell only: no version, no site list, no paths, no token. The
-	// data is loaded by the script below from /api/v1/status, which needs the
-	// Bearer token. The token lives in sessionStorage of this tab only and is
-	// sent only in the Authorization header (no cookie, no query string).
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	_, _ = w.Write([]byte(dashboardHTML))
-}
-
-const dashboardHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+	cfg := s.getConfig()
+	state := s.getState()
+	var b bytes.Buffer
+	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>webhost — panel</title>
 <style>body{font:14px/1.6 system-ui,sans-serif;margin:0;background:#0b1020;color:#e5e7eb}
 .wrap{max-width:1000px;margin:0 auto;padding:32px 16px}h1{font-size:22px}
 table{width:100%;border-collapse:collapse;margin:16px 0;background:#111827;border-radius:8px;overflow:hidden}
 th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #1f2937;font-size:13px}
 th{background:#1f2937;color:#9ca3af;font-weight:600}
-.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}
-input{background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 8px;min-width:320px}
-button{background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 12px;cursor:pointer}</style>
-</head><body><div class="wrap"><h1>webhost — control panel</h1>
-<form id="login"><label>Admin token: <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
-<button type="submit">Open</button> <span id="msg" class="bad"></span></form>
-<div id="panel" hidden><p id="info" class="muted"></p>
-<table><thead><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr></thead><tbody id="sites"></tbody></table>
-<p class="muted" id="paths"></p><p><button id="logout" type="button">Forget token</button></p></div>
-</div>
-<script>
-(function () {
-  var KEY = 'webhost.admin.token';
-  var login = document.getElementById('login'), panel = document.getElementById('panel');
-  var msg = document.getElementById('msg'), input = document.getElementById('token');
-  function saved() { try { return sessionStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
-  function save(t) { try { if (t) { sessionStorage.setItem(KEY, t); } else { sessionStorage.removeItem(KEY); } } catch (e) {} }
-  function cell(row, text, tag) {
-    var td = document.createElement('td'), el = document.createElement(tag || 'span');
-    el.textContent = text; td.appendChild(el); row.appendChild(td); return el;
-  }
-  function show(st) {
-    document.getElementById('info').textContent = 'version ' + st.version + ' · uptime ' + st.uptime_sec +
-      ' s · in-flight requests: ' + st.in_flight + ' · goroutines: ' + st.goroutines;
-    var body = document.getElementById('sites');
-    body.textContent = '';
-    (st.sites || []).forEach(function (s) {
-      var row = document.createElement('tr');
-      var name = cell(row, s.name, 'b');
-      cell(row, s.type);
-      cell(row, (s.domains || []).join(', '));
-      var src = s.root || '';
-      if (s.type === 'proxy') { src = (s.upstreams || []).map(function (u) { return u.url; }).join(', '); }
-      cell(row, src, 'code');
-      var status = s.disabled ? 'disabled' : (s.maintenance ? 'maintenance' : 'active');
-      var el = cell(row, status);
-      el.className = (s.disabled || s.maintenance) ? 'bad' : 'ok';
-      if (s.upstreams && s.upstreams.length) {
-        var up = s.upstreams.filter(function (u) { return u.healthy; }).length;
-        var m = cell(row, ' (backends ' + up + '/' + s.upstreams.length + ')');
-        m.className = 'muted';
-      }
-      body.appendChild(row);
-    });
-    document.getElementById('paths').textContent = 'config: ' + (st.config || '') + ' · data: ' + (st.data_dir || '');
-    login.hidden = true; panel.hidden = false;
-  }
-  function load(t) {
-    msg.textContent = '';
-    fetch('/api/v1/status', { headers: { 'Authorization': 'Bearer ' + t }, credentials: 'omit', cache: 'no-store' })
-      .then(function (resp) {
-        if (resp.status === 401 || resp.status === 403) {
-          save(''); login.hidden = false; panel.hidden = true;
-          msg.textContent = 'Invalid token';
-          return null;
-        }
-        if (!resp.ok) { msg.textContent = 'Error ' + resp.status; return null; }
-        return resp.json();
-      })
-      .then(function (st) { if (st) { save(t); show(st); } })
-      .catch(function () { msg.textContent = 'Request failed'; });
-  }
-  login.addEventListener('submit', function (e) {
-    e.preventDefault();
-    var t = input.value.trim();
-    input.value = '';
-    if (t) { load(t); }
-  });
-  document.getElementById('logout').addEventListener('click', function () {
-    save(''); panel.hidden = true; login.hidden = false;
-  });
-  var t = saved();
-  if (t) { load(t); }
-})();
-</script>
-</body></html>`
+.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}</style>
+</head><body><div class="wrap"><h1>webhost — control panel</h1>`)
+	fmt.Fprintf(&b, `<p class="muted">version %s · uptime %s · in-flight requests: %d · goroutines: %d</p>`,
+		version, time.Since(s.startedAt).Truncate(time.Second), s.metrics.inFlight.Load(), runtime.NumGoroutine())
+	b.WriteString(`<table><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr>`)
+	for _, rs := range state.sites {
+		src := rs.root
+		if rs.cfg.Type == "proxy" {
+			src = strings.Join(rs.cfg.Upstreams, ", ")
+		} else if rs.cfg.Type == "redirect" {
+			src = rs.cfg.RedirectTo
+		}
+		status := `<span class="ok">active</span>`
+		if atomic.LoadInt32(&rs.maintenance) == 1 {
+			status = `<span class="bad">maintenance</span>`
+		}
+		if rs.pool != nil {
+			up, total := 0, len(rs.pool.ups)
+			for _, u := range rs.pool.ups {
+				if u.isHealthy() {
+					up++
+				}
+			}
+			status += fmt.Sprintf(` <span class="muted">(backends %d/%d)</span>`, up, total)
+		}
+		fmt.Fprintf(&b, `<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>`,
+			htmlEscape(rs.cfg.Name), htmlEscape(rs.cfg.Type), htmlEscape(strings.Join(rs.cfg.Domains, ", ")),
+			htmlEscape(src), status)
+	}
+	b.WriteString(`</table>`)
+	fmt.Fprintf(&b, `<p class="muted">config: <code>%s</code> · data: <code>%s</code> · metrics: <a style="color:#60a5fa" href="/metrics">/metrics</a> (Bearer)</p>`,
+		htmlEscape(s.cfgPath), htmlEscape(cfg.DataDir))
+	b.WriteString(`</div></body></html>`)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(b.Bytes())
+}
 
 // ============================================================================
 // CLI
@@ -7598,7 +7446,7 @@ func init() {
 // defaultDataDir picks a data directory that is writable on any system:
 // as root a system-wide path, otherwise the user's config directory
 // (WEBHOST_DIR overrides both).
-func defaultDataDir() string {
+func baseDataDir() string {
 	if v := os.Getenv("WEBHOST_DIR"); v != "" {
 		return v
 	}
@@ -7654,7 +7502,7 @@ func usage() {
 Single file, stdlib only, no go.mod and no external dependencies.
 
 With no arguments:
-  webhost                                                           bootstrap on first run and start
+  webhost                                                           set up on first run, start, open the control panel
 
 Deploy and build:
   webhost build     [-all] [-os OS] [-arch ARCH] [-out DIR]         build binaries (downloads Go if missing)
@@ -7691,7 +7539,7 @@ func main() {
 	// creates a data directory, a config, a local CA and a demo site, then
 	// starts the server. Later starts just run it.
 	if len(os.Args) < 2 {
-		if err := cmdAuto(nil); err != nil {
+		if err := oneClick(); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -7788,7 +7636,7 @@ func cmdAuto(extra []string) error {
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	dir := fs.String("dir", defaultDataDir(), "data directory")
-	domain := fs.String("domain", "", "primary domain (enables Let's Encrypt ACME certificate)")
+	domain := fs.String("domain", "", "primary domain (enables Let's Encrypt certificates and accepts its terms of service)")
 	email := fs.String("email", "", "email for Let's Encrypt")
 	force := fs.Bool("force", false, "overwrite existing config.json")
 	if err := fs.Parse(args); err != nil {
@@ -7825,7 +7673,8 @@ func cmdInit(args []string) error {
 	}
 
 	cfg := defaultConfig(dataDir)
-	site := demoSite(dataDir)
+	appDefaults(cfg)
+	site := cmsSite(dataDir)
 	if *domain != "" {
 		site.Domains = []string{*domain, "www." + *domain, "localhost"}
 		site.TLS.ACME = true
@@ -7885,16 +7734,6 @@ func cmdInit(args []string) error {
 	fmt.Printf("  Admin token  : %s\n", cfg.Admin.Token)
 	fmt.Printf("  Local CA     : %s\n\n", filepath.Join(dataDir, "certs", "ca.crt"))
 	fmt.Printf("  Start: webhost run -config %s\n\n", cfgPath)
-	if *domain != "" {
-		// Running init -domain is taken as the operator's choice to use
-		// Let's Encrypt, so agree_tos stays true and the setup keeps working;
-		// but the agreement is now stated explicitly, with how to undo it.
-		fmt.Printf("  NOTICE: Let's Encrypt is enabled for %s, and 'acme.agree_tos' was set to true in\n", *domain)
-		fmt.Printf("          %s. By using Let's Encrypt you agree to its Subscriber Agreement:\n", cfgPath)
-		fmt.Printf("          https://letsencrypt.org/repository/\n")
-		fmt.Printf("          If you do not agree, set 'agree_tos': false under 'acme' in the config;\n")
-		fmt.Printf("          certificates will then not be requested.\n\n")
-	}
 	return nil
 }
 
@@ -10131,6 +9970,8 @@ type outgoingMail struct {
 	// Delivered: domains the message has already been delivered to. Retries
 	// skip them, otherwise some recipients would get duplicates.
 	Delivered []string `json:"delivered,omitempty"`
+	// RawFile: a complete message (web mail, phone); it is only signed and sent.
+	RawFile string `json:"raw_file,omitempty"`
 	// State: queued | failed.
 	State string `json:"state"`
 }
@@ -10236,6 +10077,7 @@ func (m *mailer) dkimEdKey() ed25519.PrivateKey {
 func (m *mailer) start(ctx context.Context, cfg *Config) {
 	m.reload(cfg)
 	if !cfg.Mail.Enabled {
+		go m.loop(ctx) // mail may be switched on later, from the panel
 		return
 	}
 	mc := m.config()
@@ -10304,7 +10146,7 @@ func (m *mailer) Send(ctx context.Context, msg outgoingMail) (string, error) {
 		return "", errors.New("no valid recipients")
 	}
 	msg.To = clean
-	if msg.Text == "" && msg.HTML == "" {
+	if msg.Text == "" && msg.HTML == "" && msg.RawFile == "" {
 		return "", errors.New("message has no body")
 	}
 	now := time.Now()
@@ -10368,6 +10210,7 @@ func (m *mailer) flush(ctx context.Context) error {
 		msg := pending[i]
 		err := m.deliver(ctx, &msg)
 		if err == nil {
+			m.srv.app.dropRaw(msg.RawFile)
 			if derr := db.Delete(mailColl, msg.ID); derr != nil {
 				m.lg.Errorf("mail: message %s delivered but not removed from queue: %v", msg.ID, derr)
 			}
@@ -10386,6 +10229,7 @@ func (m *mailer) flush(ctx context.Context) error {
 		msg.NextTry = time.Now().Add(wait)
 		if msg.Attempts >= mc.MaxRetries {
 			msg.State = "failed"
+			m.srv.app.bounce(&msg, err)
 			m.lg.Errorf("mail: message %s failed after %d attempts: %v", msg.ID, msg.Attempts, err)
 		} else {
 			m.lg.Warnf("mail: attempt %d for %s failed: %v — retry in %s",
@@ -10409,6 +10253,14 @@ func (m *mailer) deliver(ctx context.Context, msg *outgoingMail) error {
 		return fmt.Errorf("building message: %w", err)
 	}
 	envFrom := addrOnly(msg.From)
+	rest, lerr := m.srv.app.deliverLocal(envFrom, msg.To, data)
+	msg.To = rest
+	if lerr != nil {
+		return lerr
+	}
+	if len(rest) == 0 {
+		return nil
+	}
 
 	if mc.Relay != "" {
 		addr := mc.Relay
@@ -10824,6 +10676,9 @@ func (m *mailer) mxHosts(ctx context.Context, domain string) ([]string, error) {
 
 // buildMessage assembles an RFC 5322 message: headers, MIME parts, DKIM.
 func (m *mailer) buildMessage(msg *outgoingMail) ([]byte, error) {
+	if msg.RawFile != "" {
+		return m.signRaw(msg.RawFile)
+	}
 	mc := m.config()
 	domain := mc.DKIMDomain
 	if domain == "" {
@@ -11201,8 +11056,7 @@ func (s *Server) backupDir() string {
 	return filepath.Join(cfg.DataDir, "backups")
 }
 
-// makeBackup creates a backup (config, certificates, database; site files
-// only when backup.include_sites is true) and returns the path to the archive.
+// makeBackup creates a full backup and returns the path to the archive.
 func (s *Server) makeBackup() (string, error) {
 	cfg := s.getConfig()
 	dir := s.backupDir()
@@ -11268,6 +11122,13 @@ func (s *Server) makeBackup() (string, error) {
 	if certDir := filepath.Join(cfg.DataDir, "certs"); dirExists(certDir) {
 		if err := tarAddTree(tw, "certs", certDir); err != nil {
 			return "", err
+		}
+	}
+	for _, d := range appDataDirs {
+		if p := filepath.Join(cfg.DataDir, d); dirExists(p) {
+			if err := tarAddTree(tw, "data/"+d, p); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -11579,15 +11440,6 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 		}
 	}
 	certDir := filepath.Join(cfg.DataDir, "certs")
-	// Certificates are written through os.Root, like site files: a symlink
-	// directory inside certs (e.g. certs/evilsub -> /elsewhere) used to let
-	// "certs/evilsub/x" be written outside certs.
-	var certRoot *os.Root
-	defer func() {
-		if certRoot != nil {
-			certRoot.Close()
-		}
-	}()
 
 	report := map[string]any{}
 	var skipped []string
@@ -11669,33 +11521,25 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			report["database"] = "restored"
 			files++
 
-		case strings.HasPrefix(name, "certs/"):
-			rel := strings.TrimPrefix(name, "certs/")
-			dst, err := safeJoin(certDir, rel)
+		case strings.HasPrefix(name, "data/"):
+			dst, err := s.app.restorePath(strings.TrimPrefix(name, "data/"))
 			if err != nil {
 				skipped = append(skipped, name)
 				continue
 			}
-			relPath, err := filepath.Rel(certDir, dst)
-			if err != nil || relPath == "." {
-				skipped = append(skipped, name)
-				continue
+			if err := writeStreamAtomic(dst, tr, 0o600); err != nil {
+				return report, err
 			}
-			if certRoot == nil {
-				if err := os.MkdirAll(certDir, 0o700); err != nil {
-					return report, err
-				}
-				if certRoot, err = os.OpenRoot(certDir); err != nil {
-					return report, err
-				}
-			}
-			if why := symlinkComponent(certRoot, relPath); why != "" {
-				s.log.Warnf("restore: %s skipped: %s", name, why)
+			files++
+
+		case strings.HasPrefix(name, "certs/"):
+			dst, err := safeJoin(certDir, strings.TrimPrefix(name, "certs/"))
+			if err != nil {
 				skipped = append(skipped, name)
 				continue
 			}
 			// Certificates and keys stay private whatever the archive says.
-			if err := writeStreamInRoot(certRoot, relPath, tr, 0o600); err != nil {
+			if err := writeStreamAtomic(dst, tr, 0o600); err != nil {
 				return report, err
 			}
 			files++
@@ -11739,13 +11583,7 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			// through a symlink that already exists in it.
 			switch hdr.Typeflag {
 			case tar.TypeDir:
-				// No group/world write bits even when the process runs with umask 0,
-				// and chmod because MkdirAll leaves the mode of an existing directory.
-				mode := fs.FileMode(hdr.Mode)&0o777&^0o022 | 0o700
-				if err := st.rootDir.MkdirAll(relPath, mode); err != nil {
-					return report, err
-				}
-				if err := st.rootDir.Chmod(relPath, mode); err != nil {
+				if err := st.rootDir.MkdirAll(relPath, fs.FileMode(hdr.Mode)&0o777|0o700); err != nil {
 					return report, err
 				}
 			case tar.TypeSymlink:
@@ -11809,28 +11647,6 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 		}
 	}
 	return report, nil
-}
-
-// symlinkComponent returns a reason if any component of rel inside root is a
-// symlink (or cannot be checked), "" if the path is safe to write. os.Root
-// already keeps writes inside root, but a link to another directory inside
-// certs would still redirect a restored file there.
-func symlinkComponent(root *os.Root, rel string) string {
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	for i := range parts {
-		p := filepath.Join(parts[:i+1]...)
-		fi, err := root.Lstat(p)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return "" // the rest does not exist yet
-			}
-			return fmt.Sprintf("cannot check %s: %v", p, err)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Sprintf("%s is a symlink", p)
-		}
-	}
-	return ""
 }
 
 // stagedRestore is one site's content being unpacked next to its live root.
@@ -12975,6 +12791,8 @@ func (db *DB) writeFrame(frame dbFrame) error {
 	buf = append(buf, hdr[:]...)
 	buf = append(buf, payload...)
 	if _, err := db.wal.Write(buf); err != nil {
+		// A torn frame in the middle would hide every frame written after it.
+		_ = db.wal.Truncate(db.walBytes)
 		return fmt.Errorf("journal write: %w", err)
 	}
 	db.walBytes += int64(len(buf))
@@ -13919,7 +13737,7 @@ func unpackZip(archive, dest string, maxBytes int64) error {
 		if err != nil {
 			return err
 		}
-		mode := zf.Mode().Perm()
+		mode := zf.Mode().Perm() &^ 0o022
 		if mode == 0 {
 			mode = 0o644
 		}
@@ -13934,11 +13752,16 @@ func unpackZip(archive, dest string, maxBytes int64) error {
 			rc.Close()
 			return errors.New("archive size limit exceeded")
 		}
-		n, err := io.Copy(out, io.LimitReader(rc, limit))
-		out.Close()
+		n, err := io.Copy(out, io.LimitReader(rc, limit+1))
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
 		rc.Close()
 		if err != nil {
 			return err
+		}
+		if n > limit {
+			return errors.New("archive size limit exceeded")
 		}
 		total += n
 	}
@@ -14280,3 +14103,12845 @@ func cmdRoots(args []string) error {
 	}
 	return nil
 }
+
+// ============================================================================
+// ГОТОВЫЙ САЙТ: запуск одним щелчком
+// ============================================================================
+
+// appDataDirs — папки с файлами сайта в каталоге данных. Они входят в бэкап.
+var appDataDirs = []string{"media", "mailstore"}
+
+// oneClickStart: программу запустили без команд, двойным щелчком.
+var oneClickStart bool
+
+// defaultDataDir — своя папка, чтобы не задеть данные прежних версий webhost.
+func defaultDataDir() string {
+	if v := os.Getenv("WEBHOST_DIR"); v != "" {
+		return v
+	}
+	return baseDataDir() + "-site"
+}
+
+// oneClick создаёт всё при первом запуске, выбирает свободные порты,
+// запускает сервер и открывает браузер.
+func oneClick() error {
+	err := oneClickRun()
+	if err != nil && runtime.GOOS == "windows" {
+		// Иначе окно закроется раньше, чем человек прочитает ошибку.
+		fmt.Fprintf(os.Stderr, "\nНе удалось запустить сайт: %v\nНажмите Enter, чтобы закрыть окно.\n", err)
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	}
+	return err
+}
+
+func oneClickRun() error {
+	dir, err := filepath.Abs(defaultDataDir())
+	if err != nil {
+		return err
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if !fileExists(cfgPath) {
+		fmt.Printf("Первый запуск: создаю папку сайта %s\n", dir)
+		if err := appInit(dir, cfgPath); err != nil {
+			return err
+		}
+	} else if u := runningURL(cfgPath, dir); u != "" {
+		fmt.Printf("Сайт уже запущен, открываю %s\n", u)
+		openBrowser(u)
+		return nil
+	}
+	if err := choosePorts(cfgPath); err != nil {
+		return err
+	}
+	oneClickStart = true
+	return cmdRun([]string{"-config", cfgPath})
+}
+
+func appInit(dir, cfgPath string) error {
+	for _, d := range []string{dir, filepath.Join(dir, "logs"), filepath.Join(dir, "certs")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return err
+		}
+	}
+	cfg := defaultConfig(dir)
+	appDefaults(cfg)
+	cfg.Sites = []*SiteConfig{cmsSite(dir)}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := parseConfig(raw, cfgPath); err != nil {
+		return err
+	}
+	return saveConfig(cfg, cfgPath)
+}
+
+// appDefaults — настройки сервера, с которыми сайт живёт без присмотра.
+func appDefaults(cfg *Config) {
+	cfg.Backup = BackupConfig{Enabled: true, Spec: "30 3 * * *", Keep: 7, IncludeSites: true}
+	cfg.Limits.MaxBodyBytesMB = 256 // загрузка картинок и готовых сайтов
+	cfg.Limits.ReadTimeoutSec = 900
+	// У домена могут быть поддомены на других серверах и без https.
+	cfg.Defaults.Security.HSTSIncludeSubdomains = false
+}
+
+func cmsSite(dataDir string) *SiteConfig {
+	s := demoSite(dataDir)
+	s.Type = "cms"
+	s.ErrorPages = nil
+	return s
+}
+
+// instanceID отличает этот сайт от других программ на том же порту.
+func instanceID(dir string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(dir)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func setupKeyFile(dir string) string { return filepath.Join(dir, "setup.key") }
+
+// takeResetFile убирает из папки сайта файл-просьбу о новом пароле. Windows
+// прячет расширения, поэтому файл может называться по-разному.
+func (a *siteApp) takeResetFile() bool {
+	found := false
+	for _, n := range []string{"reset.txt", "reset", "reset.txt.txt"} {
+		if p := filepath.Join(a.dir, n); fileExists(p) && os.Remove(p) == nil {
+			found = true
+		}
+	}
+	return found
+}
+
+// runningURL: адрес панели, если этот же сайт уже запущен.
+func runningURL(cfgPath, dir string) string {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil || cfg.Listen.HTTP == "" {
+		return ""
+	}
+	base := localBase(cfg)
+	client := &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Get(base + "/_/ping")
+	if err != nil {
+		return ""
+	}
+	resp.Body.Close()
+	if resp.Header.Get("X-Webhost-App") != instanceID(dir) {
+		return ""
+	}
+	if key, err := os.ReadFile(setupKeyFile(dir)); err == nil {
+		return base + "/panel/setup?key=" + url.QueryEscape(strings.TrimSpace(string(key)))
+	}
+	return base + "/panel/"
+}
+
+// localBase — адрес сайта с этого же компьютера.
+func localBase(cfg *Config) string {
+	_, port, err := net.SplitHostPort(cfg.Listen.HTTP)
+	if err != nil || port == "80" || port == "" {
+		return "http://localhost"
+	}
+	return "http://localhost:" + port
+}
+
+// choosePorts записывает в config.json свободные порты.
+func choosePorts(cfgPath string) error {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	h := pickListen(cfg.Listen.HTTP, "", 80, 8080)
+	t := pickListen(cfg.Listen.HTTPS, "", 443, 8443)
+	ad := pickListen(cfg.Admin.Listen, "127.0.0.1", 0, 9080)
+	if h == cfg.Listen.HTTP && t == cfg.Listen.HTTPS && ad == cfg.Admin.Listen {
+		return nil
+	}
+	return editConfigFile(cfgPath, func(c *Config) error {
+		c.Listen.HTTP, c.Listen.HTTPS, c.Admin.Listen = h, t, ad
+		return nil
+	})
+}
+
+// pickListen возвращает первый свободный адрес: обычный порт, затем тот, что
+// записан в настройках, затем запасные. Адрес, заданный вручную, не меняется.
+func pickListen(cur, host string, std, spare int) string {
+	if h, _, err := net.SplitHostPort(cur); err == nil && h != host {
+		return cur
+	}
+	var try []string
+	if std > 0 {
+		try = append(try, net.JoinHostPort(host, strconv.Itoa(std)))
+	}
+	if cur != "" {
+		try = append(try, cur)
+	}
+	for p := spare; p < spare+20; p++ {
+		try = append(try, net.JoinHostPort(host, strconv.Itoa(p)))
+	}
+	for _, addr := range try {
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			_ = ln.Close()
+			return addr
+		}
+	}
+	return cur
+}
+
+// openBrowser открывает адрес в обычном браузере. На сервере без экрана
+// ничего не делает: адрес напечатан в окне.
+func openBrowser(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	case "darwin":
+		cmd = exec.Command("open", u)
+	default:
+		if (os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") || !commandExists("xdg-open") {
+			return
+		}
+		cmd = exec.Command("xdg-open", u)
+	}
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
+}
+
+// virtualNet — сети виртуальных машин и контейнеров: снаружи их не видно.
+var virtualNet = regexp.MustCompile(`^(docker|podman|br-|bridge|veth|virbr|vmnet|vboxnet|vEthernet|lxc|lxd|cni|flannel)`)
+
+// hostAddrs — адреса IPv4, по которым этот компьютер видят другие.
+func hostAddrs() []netip.Addr {
+	var out []netip.Addr
+	ifs, _ := net.Interfaces()
+	for _, i := range ifs {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || virtualNet.MatchString(i.Name) {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, ad := range addrs {
+			if p, err := netip.ParsePrefix(ad.String()); err == nil {
+				if ip := p.Addr().Unmap(); ip.Is4() && ip.IsGlobalUnicast() {
+					out = append(out, ip)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// consoleLog: при запуске щелчком в окне остаётся только понятное человеку,
+// а журнал пишется в файл.
+func consoleLog() io.Writer {
+	if oneClickStart {
+		return io.Discard
+	}
+	return os.Stdout
+}
+
+// ---------------------------------------------------------------------------
+// Исправления основы
+// ---------------------------------------------------------------------------
+
+// mergeSiteBlocks: блок security, compress, cache или rate_limit у сайта
+// дополняет общие настройки. Раньше он заменял их целиком, и строка с одним
+// только csp выключала защиту файлов с точкой.
+func mergeSiteBlocks(b []byte, cfg *Config) error {
+	var raw struct {
+		Sites []struct {
+			Security  json.RawMessage `json:"security"`
+			Compress  json.RawMessage `json:"compress"`
+			Cache     json.RawMessage `json:"cache"`
+			RateLimit json.RawMessage `json:"rate_limit"`
+		} `json:"sites"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	given := func(m json.RawMessage) bool { return len(m) > 0 && string(m) != "null" }
+	for i, rs := range raw.Sites {
+		if i >= len(cfg.Sites) || cfg.Sites[i] == nil {
+			continue
+		}
+		sc := cfg.Sites[i]
+		if given(rs.Security) {
+			v := cfg.Defaults.Security
+			if err := json.Unmarshal(rs.Security, &v); err != nil {
+				return err
+			}
+			sc.Security = &v
+		}
+		if given(rs.Compress) {
+			v := cfg.Defaults.Compress
+			v.Types = slices.Clone(v.Types)
+			if err := json.Unmarshal(rs.Compress, &v); err != nil {
+				return err
+			}
+			sc.Compress = &v
+		}
+		if given(rs.Cache) {
+			v := cfg.Defaults.Cache
+			v.ByExtension = maps.Clone(v.ByExtension)
+			if err := json.Unmarshal(rs.Cache, &v); err != nil {
+				return err
+			}
+			sc.Cache = &v
+		}
+		if given(rs.RateLimit) {
+			v := cfg.Defaults.RateLimit
+			v.Exempt = slices.Clone(v.Exempt)
+			if err := json.Unmarshal(rs.RateLimit, &v); err != nil {
+				return err
+			}
+			sc.RateLimit = &v
+		}
+	}
+	return nil
+}
+
+// indexFoldASCII ищет sub без учёта регистра. strings.ToLower меняет длину
+// некоторых букв Юникода, и найденное в её результате место не совпадало с
+// исходной строкой.
+func indexFoldASCII(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(sub)], sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+// releaseInUse: на эту версию сайта сейчас указывает ссылка рядом с releases.
+func releaseInUse(rels, name string) bool {
+	parent := filepath.Dir(rels)
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if currentRelease(filepath.Join(parent, e.Name())) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTrusted: для имени есть действующий сертификат, которому верят браузеры.
+func (cm *certManager) hasTrusted(host string) bool {
+	c := cm.lookup(strings.ToLower(host))
+	return c != nil && c.Leaf != nil && time.Now().Before(c.Leaf.NotAfter) &&
+		c.Leaf.Issuer.CommonName != appName+" local CA"
+}
+
+// editConfigFile меняет config.json в том виде, в каком он записан: значения
+// по умолчанию в него не копируются.
+func editConfigFile(p string, fn func(*Config) error) error {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	cfg := defaultConfig(filepath.Dir(p))
+	cfg.Sites = nil
+	if err := json.Unmarshal(b, cfg); err != nil {
+		return err
+	}
+	if err := fn(cfg); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if _, err := parseConfig(out, p); err != nil {
+		return err
+	}
+	return writeFileAtomic(p, append(out, '\n'))
+}
+
+// ============================================================================
+// ГОТОВЫЙ САЙТ: приложение
+// ============================================================================
+
+const (
+	cookieSite = "wh_session" // панель и посетители сайта
+	cookieMail = "wh_mail"    // почта в браузере
+	cookieNote = "wh_note"    // сообщение, которое показывается один раз
+)
+
+// siteSettings — то, что человек задаёт в панели.
+type siteSettings struct {
+	Ready    bool       `json:"ready"`
+	Name     string     `json:"name"`
+	Tagline  string     `json:"tagline"`
+	Lang     string     `json:"lang"`
+	Mode     string     `json:"mode"` // cms: страницы из панели; files: загруженный готовый сайт
+	Home     string     `json:"home"` // страница, которая открывается первой; пусто: лента блога
+	Menu     []menuItem `json:"menu"`
+	Theme    string     `json:"theme"`
+	Accent   string     `json:"accent"`
+	Font     string     `json:"font"`
+	Logo     string     `json:"logo"`
+	Footer   string     `json:"footer"`
+	CSS      string     `json:"css"`
+	Head     string     `json:"head"`
+	Register bool       `json:"register"`
+	Notify   string     `json:"notify"` // куда сообщать о заявках
+	Domain   string     `json:"domain"`
+	Typed    string     `json:"typed"` // домен кириллицей, как его написал человек
+	PublicIP string     `json:"public_ip"`
+	MailOn   bool       `json:"mail_on"`
+}
+
+type menuItem struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+var hexColor = regexp.MustCompile("^#[0-9a-fA-F]{6}$")
+
+func (s *siteSettings) fill() {
+	if s.Lang == "" {
+		s.Lang = "ru"
+	}
+	if s.Mode == "" {
+		s.Mode = "cms"
+	}
+	if s.Theme == "" {
+		s.Theme = "light"
+	}
+	if !hexColor.MatchString(s.Accent) {
+		s.Accent = "#2563eb"
+	}
+	if s.Font == "" {
+		s.Font = "sans"
+	}
+	if s.Name == "" {
+		s.Name = "Мой сайт"
+	}
+}
+
+// siteApp — всё, чем готовый сайт дополняет сервер.
+type siteApp struct {
+	srv *Server
+	lg  *Logger
+	db  *DB
+	dir string
+
+	mu    sync.RWMutex
+	set   siteSettings
+	pages map[string]*sitePage // указатели не меняются, только заменяются
+
+	secret   []byte
+	setupKey string
+	setupMu  sync.Mutex // мастер настройки не должен сработать дважды
+	tpl      *template.Template
+	cross    *http.CrossOriginProtection
+
+	logins  *rateLimiter // вход: против перебора паролей
+	actions *rateLimiter // формы, регистрация, сброс пароля
+
+	stats *siteStats
+	sql   *sqlEngine
+	mbox  *mailStore
+	mx    *mailServer
+	quit  chan struct{} // просьба остановиться, кнопка в панели
+}
+
+func newSiteApp(s *Server) (*siteApp, error) {
+	a := &siteApp{
+		srv: s, lg: s.log, db: s.db, dir: s.cfg.DataDir,
+		pages:    map[string]*sitePage{},
+		setupKey: randomToken(18),
+		cross:    http.NewCrossOriginProtection(),
+		logins:   newRateLimiter(0.1, 10, nil),
+		actions:  newRateLimiter(0.1, 12, nil),
+		quit:     make(chan struct{}, 1),
+	}
+	for _, d := range appDataDirs {
+		if err := os.MkdirAll(filepath.Join(a.dir, d), 0o750); err != nil {
+			return nil, err
+		}
+	}
+	if err := a.db.EnsureIndex("users", "email", true); err != nil {
+		return nil, err
+	}
+	var err error
+	if a.tpl, err = template.New("site").Funcs(siteFuncs).Parse(panelTemplates + siteTemplates + mailTemplates); err != nil {
+		return nil, fmt.Errorf("шаблоны: %w", err)
+	}
+	a.stats = newSiteStats(a)
+	a.sql = newSQLEngine(a.db)
+	a.mbox = newMailStore(a)
+	a.mx = newMailServer(a)
+	if err := a.load(); err != nil {
+		return nil, err
+	}
+	if a.set.Ready {
+		_ = os.Remove(setupKeyFile(a.dir))
+	} else if err := os.WriteFile(setupKeyFile(a.dir), []byte(a.setupKey+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// load читает из базы то, что приложение держит в памяти.
+func (a *siteApp) load() error {
+	var set siteSettings
+	if err := a.db.Get("settings", "site", &set); err != nil && !errors.Is(err, errDBNotFound) {
+		return err
+	}
+	set.fill()
+
+	var sec struct {
+		Key []byte `json:"key"`
+	}
+	if err := a.db.Get("settings", "secret", &sec); err != nil || len(sec.Key) < 32 {
+		sec.Key = make([]byte, 32)
+		_, _ = rand.Read(sec.Key)
+		if _, err := a.db.Put("settings", "secret", sec); err != nil {
+			return err
+		}
+	}
+	pages := map[string]*sitePage{}
+	for _, res := range a.db.Find("pages", dbQuery{}) {
+		p := new(sitePage)
+		if err := json.Unmarshal(res.Doc, p); err != nil {
+			a.lg.Warnf("страница %s не прочиталась: %v", res.ID, err)
+			continue
+		}
+		p.ID = res.ID
+		pages[p.ID] = p
+	}
+	a.mu.Lock()
+	a.set, a.secret, a.pages = set, sec.Key, pages
+	a.mu.Unlock()
+	a.stats.load()
+	a.mbox.load()
+	return nil
+}
+
+// afterRestore: базу заменили содержимым бэкапа.
+func (a *siteApp) afterRestore() {
+	if err := a.load(); err != nil {
+		a.lg.Errorf("после восстановления: %v", err)
+	}
+	a.mx.apply()
+}
+
+// restorePath — куда положить файл из бэкапа. Разрешены только свои папки.
+func (a *siteApp) restorePath(rel string) (string, error) {
+	top, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if !slices.Contains(appDataDirs, top) {
+		return "", fmt.Errorf("неизвестная папка: %s", rel)
+	}
+	return safeJoin(a.dir, rel)
+}
+
+func (a *siteApp) start(ctx context.Context) {
+	go a.stats.loop(ctx)
+	go func() {
+		for {
+			a.cleanup()
+			if sleepCtx(ctx, time.Hour) != nil {
+				return
+			}
+		}
+	}()
+	a.mx.apply()
+}
+
+func (a *siteApp) stop() {
+	a.mx.stop()
+	a.stats.flush()
+}
+
+// cleanup убирает просроченное.
+func (a *siteApp) cleanup() {
+	now := time.Now()
+	for _, coll := range []string{"sessions", "tokens"} {
+		for _, res := range a.db.Find(coll, dbQuery{}) {
+			var d struct {
+				Expires time.Time `json:"expires"`
+			}
+			if json.Unmarshal(res.Doc, &d) != nil || now.After(d.Expires) {
+				_ = a.db.Delete(coll, res.ID)
+			}
+		}
+	}
+	// Письма, которые так и не ушли, через месяц убираются из очереди.
+	for _, res := range a.db.Find(mailColl, dbQuery{}) {
+		var m outgoingMail
+		if json.Unmarshal(res.Doc, &m) == nil && m.State == "failed" && now.Sub(m.CreatedAt) > 30*24*time.Hour {
+			a.dropRaw(m.RawFile)
+			_ = a.db.Delete(mailColl, res.ID)
+		}
+	}
+	a.logins.cleanup(time.Hour)
+	a.actions.cleanup(time.Hour)
+	a.mbox.emptyOldTrash(30 * 24 * time.Hour)
+}
+
+// welcome печатает адреса и при запуске щелчком открывает браузер.
+func (a *siteApp) welcome() {
+	cfg := a.srv.getConfig()
+	if !slices.ContainsFunc(cfg.Sites, func(s *SiteConfig) bool { return s.Type == "cms" && !s.Disabled }) {
+		return // сервер используют как обычный хостинг
+	}
+	base, set := localBase(cfg), a.settings()
+	if set.Ready {
+		tail := "/panel/"
+		fmt.Printf("\n  Сайт запущен.\n  Сайт:   %s/\n  Панель: %s/panel/\n", a.publicURL(), base)
+		if link := a.ownerReset(); link != "" {
+			tail = link
+			fmt.Printf("  Новый пароль владельца: %s\n", base+link)
+		}
+		if oneClickStart {
+			openBrowser(base + tail)
+		}
+	} else {
+		tail := "/panel/setup?key=" + a.setupKey
+		fmt.Printf("\n  Сайт запущен. Осталось задать название и пароль, откройте в браузере:\n    %s\n", base+tail)
+		_, port, _ := net.SplitHostPort(cfg.Listen.HTTP)
+		for i, ip := range hostAddrs() {
+			if i == 0 {
+				fmt.Print("  или с другого компьютера:\n")
+			}
+			fmt.Printf("    http://%s%s\n", net.JoinHostPort(ip.String(), port), tail)
+		}
+		if oneClickStart {
+			openBrowser(base + tail)
+		}
+	}
+	fmt.Printf("\n  Папка сайта: %s\n  Журнал: %s\n", a.dir, filepath.Join(cfg.Log.Dir, cfg.Log.ErrorFile))
+	if oneClickStart {
+		fmt.Print("\n  Не закрывайте это окно: пока оно открыто, сайт работает.\n\n")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Настройки
+// ---------------------------------------------------------------------------
+
+func (a *siteApp) settings() siteSettings {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.set
+}
+
+func (a *siteApp) updateSettings(fn func(*siteSettings)) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	set := a.set
+	set.Menu = slices.Clone(set.Menu)
+	fn(&set)
+	set.fill()
+	if _, err := a.db.Put("settings", "site", set); err != nil {
+		return err
+	}
+	a.set = set
+	return nil
+}
+
+// editConfig меняет config.json и сразу применяет его.
+func (a *siteApp) editConfig(fn func(*Config) error) error {
+	a.srv.editMu.Lock()
+	err := editConfigFile(a.srv.cfgPath, fn)
+	a.srv.editMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return a.srv.Reload()
+}
+
+// publicURL — адрес сайта для писем и ссылок. Имя из запроса сюда не
+// попадает: иначе чужой человек подменил бы адрес в письме о сбросе пароля.
+func (a *siteApp) publicURL() string {
+	d := a.settings().Domain
+	switch {
+	case d == "":
+		return localBase(a.srv.getConfig())
+	case a.srv.certs.hasTrusted(d):
+		return "https://" + d
+	}
+	return "http://" + d
+}
+
+func (a *siteApp) mailReady() bool { return a.srv.mail.config().Enabled }
+
+func (a *siteApp) sendMail(to, subject, text string, headers map[string]string) error {
+	if !a.mailReady() {
+		return errors.New("почта на сайте не включена")
+	}
+	_, err := a.srv.mail.Send(context.Background(), outgoingMail{
+		To: []string{to}, Subject: subject, Text: text, Headers: headers,
+	})
+	return err
+}
+
+// sign — подпись значений ключом этого сайта.
+func (a *siteApp) sign(parts ...string) string {
+	a.mu.RLock()
+	m := hmac.New(sha256.New, a.secret)
+	a.mu.RUnlock()
+	for _, p := range parts {
+		m.Write([]byte(p))
+		m.Write([]byte{0})
+	}
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
+}
+
+// ---------------------------------------------------------------------------
+// Страницы и записи блога
+// ---------------------------------------------------------------------------
+
+type sitePage struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"` // page | post
+	Slug      string    `json:"slug"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	Excerpt   string    `json:"excerpt"`
+	Cover     string    `json:"cover"`
+	Tags      []string  `json:"tags"`
+	Access    string    `json:"access"` // "" для всех | members
+	Draft     bool      `json:"draft"`
+	Raw       bool      `json:"raw"` // HTML записан владельцем как есть
+	SEO       string    `json:"seo"`
+	Author    string    `json:"author"`
+	Created   time.Time `json:"created"`
+	Updated   time.Time `json:"updated"`
+	Published time.Time `json:"published"`
+}
+
+// URL — адрес страницы на сайте.
+func (p *sitePage) URL() string {
+	if p.Kind == "post" {
+		return "/blog/" + p.Slug
+	}
+	return "/" + p.Slug
+}
+
+// Hidden: посетители страницу пока не видят — это черновик или запись с датой
+// в будущем.
+func (p *sitePage) Hidden() bool { return p.Draft || p.Published.After(time.Now()) }
+
+// reservedSlugs заняты самим сайтом.
+var reservedSlugs = map[string]bool{
+	"panel": true, "mail": true, "media": true, "blog": true, "tag": true, "search": true, "login": true,
+	"logout": true, "register": true, "reset": true, "confirm": true, "account": true, "form": true,
+}
+
+func (a *siteApp) page(id string) *sitePage {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.pages[id]
+}
+
+func (a *siteApp) findPage(kind, slug string) *sitePage {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, p := range a.pages {
+		if p.Kind == kind && p.Slug == slug {
+			return p
+		}
+	}
+	return nil
+}
+
+// listPages: записи от новых к старым, страницы по названию.
+func (a *siteApp) listPages(kind string, drafts bool) []*sitePage {
+	a.mu.RLock()
+	var out []*sitePage
+	for _, p := range a.pages {
+		if p.Kind == kind && (drafts || !p.Hidden()) {
+			out = append(out, p)
+		}
+	}
+	a.mu.RUnlock()
+	slices.SortFunc(out, func(x, y *sitePage) int {
+		if kind == "post" {
+			tx, ty := x.Published, y.Published
+			if tx.IsZero() {
+				tx = x.Updated
+			}
+			if ty.IsZero() {
+				ty = y.Updated
+			}
+			if c := ty.Compare(tx); c != 0 {
+				return c
+			}
+		}
+		if c := strings.Compare(x.Title, y.Title); c != 0 {
+			return c
+		}
+		return strings.Compare(x.ID, y.ID)
+	})
+	return out
+}
+
+func (a *siteApp) savePage(p *sitePage) error {
+	if p.Title = strings.TrimSpace(p.Title); p.Title == "" {
+		return errors.New("Нужен заголовок.")
+	}
+	if p.Slug = slugify(p.Slug); p.Slug == "" {
+		p.Slug = slugify(p.Title)
+	}
+	if p.Slug == "" {
+		p.Slug = "page-" + randomID()[:6]
+	}
+	if p.Kind == "page" && reservedSlugs[p.Slug] {
+		p.Slug += "-1"
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	taken := func() bool {
+		for _, o := range a.pages {
+			if o.Kind == p.Kind && o.Slug == p.Slug && o.ID != p.ID {
+				return true
+			}
+		}
+		return false
+	}
+	for n, base := 2, p.Slug; taken(); n++ {
+		p.Slug = fmt.Sprintf("%s-%d", base, n)
+	}
+	now := time.Now()
+	if p.ID == "" {
+		p.ID, p.Created = randomID(), now
+	}
+	p.Updated = now
+	if !p.Draft && p.Published.IsZero() {
+		p.Published = now
+	}
+	cp := *p
+	if _, err := a.db.Put("pages", p.ID, cp); err != nil {
+		return err
+	}
+	a.pages[p.ID] = &cp
+	return nil
+}
+
+func (a *siteApp) deletePage(id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.db.Delete("pages", id); err != nil {
+		return err
+	}
+	delete(a.pages, id)
+	return nil
+}
+
+var translit = map[rune]string{
+	'а': "a", 'б': "b", 'в': "v", 'г': "g", 'д': "d", 'е': "e", 'ё': "e", 'ж': "zh", 'з': "z", 'и': "i", 'й': "y",
+	'к': "k", 'л': "l", 'м': "m", 'н': "n", 'о': "o", 'п': "p", 'р': "r", 'с': "s", 'т': "t", 'у': "u", 'ф': "f",
+	'х': "h", 'ц': "ts", 'ч': "ch", 'ш': "sh", 'щ': "sch", 'ъ': "", 'ы': "y", 'ь': "", 'э': "e", 'ю': "yu", 'я': "ya",
+	'і': "i", 'ї': "yi", 'є': "ye", 'ґ': "g",
+}
+
+// slugify делает из заголовка часть адреса: «О нас» → o-nas.
+func slugify(s string) string {
+	var b strings.Builder
+	dash := false
+	for _, c := range strings.ToLower(s) {
+		t, ok := translit[c]
+		if !ok && (c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+			t, ok = string(c), true
+		}
+		if !ok {
+			dash = b.Len() > 0
+			continue
+		}
+		if dash && t != "" {
+			b.WriteByte('-')
+			dash = false
+		}
+		b.WriteString(t)
+		if b.Len() >= 80 {
+			break
+		}
+	}
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Пользователи и вход
+// ---------------------------------------------------------------------------
+
+type siteUser struct {
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Name      string    `json:"name"`
+	Role      string    `json:"role"` // admin | editor | member
+	Hash      string    `json:"hash"`
+	Blocked   bool      `json:"blocked"`
+	Confirmed bool      `json:"confirmed"`
+	Created   time.Time `json:"created"`
+	Seen      time.Time `json:"seen"`
+}
+
+// Staff: может входить в панель.
+func (u *siteUser) Staff() bool { return u != nil && (u.Role == "admin" || u.Role == "editor") }
+
+func (u *siteUser) Title() string {
+	if u.Name != "" {
+		return u.Name
+	}
+	return u.Email
+}
+
+func normEmail(s string) string { return strings.ToLower(addrOnly(s)) }
+
+func checkPassword(p string) error {
+	switch n := len([]rune(p)); {
+	case n < 10:
+		return errors.New("Пароль должен быть не короче 10 символов.")
+	case n > 200:
+		return errors.New("Пароль слишком длинный.")
+	}
+	return nil
+}
+
+func (a *siteApp) userByID(id string) *siteUser {
+	var u siteUser
+	if id == "" || a.db.Get("users", id, &u) != nil {
+		return nil
+	}
+	return &u
+}
+
+func (a *siteApp) userByEmail(email string) *siteUser {
+	if email = normEmail(email); email == "" {
+		return nil
+	}
+	res, ok := a.db.FindOne("users", dbQuery{Eq: map[string]string{"email": email}})
+	var u siteUser
+	if !ok || json.Unmarshal(res.Doc, &u) != nil {
+		return nil
+	}
+	return &u
+}
+
+func (a *siteApp) users() []siteUser {
+	var out []siteUser
+	for _, res := range a.db.Find("users", dbQuery{SortBy: "email"}) {
+		var u siteUser
+		if json.Unmarshal(res.Doc, &u) == nil {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func (a *siteApp) saveUser(u *siteUser) error {
+	if u.Email = normEmail(u.Email); u.Email == "" {
+		return errors.New("Укажите правильный e-mail.")
+	}
+	if o := a.userByEmail(u.Email); o != nil && o.ID != u.ID {
+		return errors.New("Такой e-mail уже занят.")
+	}
+	if u.ID == "" {
+		u.ID, u.Created = randomID(), time.Now()
+	}
+	_, err := a.db.Put("users", u.ID, u)
+	return err
+}
+
+// otherAdmins: сколько владельцев останется, если не считать этого.
+func (a *siteApp) otherAdmins(id string) int {
+	n := 0
+	for _, u := range a.users() {
+		if u.Role == "admin" && !u.Blocked && u.ID != id {
+			n++
+		}
+	}
+	return n
+}
+
+// login проверяет e-mail и пароль. Ответ и время одинаковы для неверного
+// пароля и для неизвестного адреса.
+func (a *siteApp) login(r *http.Request, email, pass string) (*siteUser, error) {
+	if !a.logins.allow(clientIP(r)) {
+		return nil, errors.New("Слишком много попыток входа. Подождите минуту.")
+	}
+	u := a.userByEmail(email)
+	hash := ""
+	if u != nil {
+		hash = u.Hash
+	}
+	if hash == "" {
+		hash = dummyPasswordHash()
+	}
+	ok := basicAuthVerifier().verify(r.Context(), normEmail(email), pass, hash)
+	if u == nil || !ok || u.Blocked {
+		return nil, errors.New("Неверный e-mail или пароль.")
+	}
+	if !u.Confirmed {
+		return nil, errors.New("Сначала подтвердите e-mail: ссылка в письме, которое мы отправили.")
+	}
+	u.Seen = time.Now()
+	return u, a.saveUser(u)
+}
+
+// siteSession — вход в панель, на сайт (UID) или в почту (Box).
+type siteSession struct {
+	UID     string    `json:"uid,omitempty"`
+	Box     string    `json:"box,omitempty"`
+	CSRF    string    `json:"csrf"`
+	Expires time.Time `json:"expires"`
+}
+
+// tokenKey: в базе лежит только хеш, по нему нельзя войти.
+func tokenKey(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *siteApp) startSession(w http.ResponseWriter, r *http.Request, cookie string, s siteSession, ttl time.Duration) error {
+	tok := randomToken(32)
+	s.CSRF = randomToken(18)
+	s.Expires = time.Now().Add(ttl)
+	if _, err := a.db.Put("sessions", tokenKey(tok), s); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: cookie, Value: tok, Path: "/", Expires: s.Expires, HttpOnly: true,
+		Secure: schemeOf(r) == "https", SameSite: http.SameSiteLaxMode,
+	})
+	return nil
+}
+
+func (a *siteApp) session(r *http.Request, cookie string) *siteSession {
+	c, err := r.Cookie(cookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	var s siteSession
+	if a.db.Get("sessions", tokenKey(c.Value), &s) != nil || time.Now().After(s.Expires) {
+		return nil
+	}
+	return &s
+}
+
+func (a *siteApp) endSession(w http.ResponseWriter, r *http.Request, cookie string) {
+	if c, err := r.Cookie(cookie); err == nil && c.Value != "" {
+		_ = a.db.Delete("sessions", tokenKey(c.Value))
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookie, Path: "/", MaxAge: -1, HttpOnly: true})
+}
+
+// dropSessions закрывает все входы человека, кроме текущего.
+func (a *siteApp) dropSessions(uid string, keep *siteSession) {
+	for _, res := range a.db.Find("sessions", dbQuery{Eq: map[string]string{"uid": uid}}) {
+		var s siteSession
+		if json.Unmarshal(res.Doc, &s) == nil && keep != nil && s.CSRF == keep.CSRF {
+			continue
+		}
+		_ = a.db.Delete("sessions", res.ID)
+	}
+}
+
+func (a *siteApp) currentUser(r *http.Request) (*siteUser, *siteSession) {
+	s := a.session(r, cookieSite)
+	if s == nil {
+		return nil, nil
+	}
+	u := a.userByID(s.UID)
+	if u == nil || u.Blocked {
+		return nil, nil
+	}
+	return u, s
+}
+
+// siteToken — одноразовая ссылка из письма.
+type siteToken struct {
+	Kind    string    `json:"kind"` // reset | confirm
+	UID     string    `json:"uid"`
+	Expires time.Time `json:"expires"`
+}
+
+func (a *siteApp) newToken(kind, uid string, ttl time.Duration) (string, error) {
+	tok := randomToken(24)
+	_, err := a.db.Put("tokens", tokenKey(tok), siteToken{Kind: kind, UID: uid, Expires: time.Now().Add(ttl)})
+	return tok, err
+}
+
+func (a *siteApp) tokenUser(kind, tok string, use bool) *siteUser {
+	var t siteToken
+	if tok == "" || a.db.Get("tokens", tokenKey(tok), &t) != nil || t.Kind != kind || time.Now().After(t.Expires) {
+		return nil
+	}
+	if use {
+		_ = a.db.Delete("tokens", tokenKey(tok))
+	}
+	return a.userByID(t.UID)
+}
+
+// ---------------------------------------------------------------------------
+// Ответы
+// ---------------------------------------------------------------------------
+
+var ruMonths = [...]string{"", "января", "февраля", "марта", "апреля", "мая", "июня",
+	"июля", "августа", "сентября", "октября", "ноября", "декабря"}
+
+func ruDate(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	t = t.Local()
+	return fmt.Sprintf("%d %s %d", t.Day(), ruMonths[t.Month()], t.Year())
+}
+
+func ruDateTime(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return ruDate(t) + ", " + t.Local().Format("15:04")
+}
+
+var siteFuncs = template.FuncMap{
+	"date":  ruDate,
+	"dt":    ruDateTime,
+	"bytes": humanBytes,
+	// bytes64: то же для размера типа int.
+	"bytes64": func(n int) string { return humanBytes(int64(n)) },
+	"join":    func(s []string) string { return strings.Join(s, ", ") },
+	// pair передаёт вложенному шаблону несколько значений сразу.
+	"pair": func(kv ...any) map[string]any {
+		m := map[string]any{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			k, _ := kv[i].(string)
+			m[k] = kv[i+1]
+		}
+		return m
+	},
+	"emptyField": func() formField { return formField{Type: "text"} },
+	"emptyMenu":  func() menuItem { return menuItem{} },
+	// link пропускает tel: и другие безопасные адреса, которые шаблон отбросил бы.
+	"link": func(s string) template.URL {
+		if v, ok := safeLink(s, false); ok {
+			return template.URL(v)
+		}
+		return "#"
+	},
+}
+
+func (a *siteApp) render(w http.ResponseWriter, code int, name string, data any) {
+	var b bytes.Buffer
+	if err := a.tpl.ExecuteTemplate(&b, name, data); err != nil {
+		a.lg.Errorf("шаблон %s: %v", name, err)
+		http.Error(w, "Страница не собралась, подробности в журнале сервера.", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	_, _ = w.Write(b.Bytes())
+}
+
+// note оставляет сообщение для следующей страницы. Оно лежит в cookie, а не в
+// адресе: ссылкой его не подделать.
+func (a *siteApp) note(w http.ResponseWriter, ok bool, text string) {
+	kind := "-"
+	if ok {
+		kind = "+"
+	}
+	if r := []rune(text); len(r) > 400 {
+		text = string(r[:400]) + "…"
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieNote, Value: b64u([]byte(kind + text)), Path: "/", MaxAge: 60,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (a *siteApp) takeNote(w http.ResponseWriter, r *http.Request) (ok, bad string) {
+	c, err := r.Cookie(cookieNote)
+	if err != nil || c.Value == "" {
+		return "", ""
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookieNote, Path: "/", MaxAge: -1, HttpOnly: true})
+	b, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil || len(b) < 2 {
+		return "", ""
+	}
+	if b[0] == '+' {
+		return string(b[1:]), ""
+	}
+	return "", string(b[1:])
+}
+
+// localNext пропускает только адреса этого же сайта.
+func localNext(s, def string) string {
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.ContainsAny(s, "\\\r\n\t") {
+		return def
+	}
+	return s
+}
+
+// serve — вход всех запросов к готовому сайту.
+func (a *siteApp) serve(rs *runtimeSite, w http.ResponseWriter, r *http.Request) {
+	p := path.Clean("/" + r.URL.Path)
+	// Большие файлы принимаем только от тех, кто вошёл.
+	if r.Method == http.MethodPost && r.Body != nil && p != "/api/sql" && a.session(r, cookieSite) == nil && a.session(r, cookieMail) == nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	}
+	switch {
+	case p == "/_/ping":
+		w.Header().Set("X-Webhost-App", instanceID(a.dir))
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case strings.HasPrefix(p, "/_/"):
+		a.serveAsset(w, r, p)
+		return
+	case p == "/panel" || strings.HasPrefix(p, "/panel/"):
+		a.servePanel(w, r, p)
+		return
+	}
+	set := a.settings()
+	if !set.Ready {
+		w.Header().Set("Retry-After", "600")
+		w.Header().Set("Cache-Control", "no-store")
+		a.render(w, http.StatusServiceUnavailable, "s-wait", nil)
+		return
+	}
+	switch {
+	case p == "/api/sql":
+		a.serveAPI(w, r)
+	case p == "/mail" || strings.HasPrefix(p, "/mail/"):
+		a.serveWebmail(w, r, p)
+	case strings.HasPrefix(p, "/media/"):
+		a.serveMedia(w, r, p)
+	case strings.HasPrefix(p, "/form/"):
+		a.submitForm(w, r, strings.TrimPrefix(p, "/form/"))
+	case set.Mode == "files":
+		if r.Method == http.MethodGet && (strings.HasSuffix(r.URL.Path, "/") || strings.HasSuffix(p, ".html")) {
+			a.stats.hit(r, p)
+		}
+		rs.serveStatic(w, r)
+	default:
+		a.servePublic(w, r, p, set)
+	}
+}
+
+// plainText оставляет от HTML только слова: для поиска и описаний.
+func plainText(s string, limit int) string {
+	var b strings.Builder
+	tag, space := false, false
+	n := 0
+	for _, c := range s {
+		switch {
+		case c == '<':
+			tag, space = true, true
+		case c == '>' && tag:
+			tag = false
+		case tag:
+		case unicode.IsSpace(c):
+			space = true
+		default:
+			if space && b.Len() > 0 {
+				b.WriteByte(' ')
+				n++
+			}
+			space = false
+			b.WriteRune(c)
+			if n++; limit > 0 && n >= limit {
+				return b.String() + "…"
+			}
+		}
+	}
+	return b.String()
+}
+
+// ============================================================================
+// ОЧИСТКА HTML
+//
+// Текст из редактора и чужие письма проходят через список разрешённого: теги и
+// атрибуты, которых в нём нет, выбрасываются, остальное пишется заново.
+// ============================================================================
+
+// htmlTags — разрешённые теги и их собственные атрибуты.
+var htmlTags = map[string]string{
+	"p": "", "br": "", "hr": "", "div": "", "span": "", "section": "", "h1": "id", "h2": "id", "h3": "id", "h4": "id", "h5": "id", "h6": "id",
+	"b": "", "strong": "", "i": "", "em": "", "u": "", "s": "", "strike": "", "del": "", "ins": "", "sub": "", "sup": "", "small": "", "mark": "",
+	"a": "href target", "img": "src alt width height", "ul": "", "ol": "start", "li": "", "dl": "", "dt": "", "dd": "",
+	"blockquote": "", "pre": "", "code": "", "kbd": "", "figure": "", "figcaption": "", "details": "open", "summary": "",
+	"table": "", "caption": "", "thead": "", "tbody": "", "tfoot": "", "tr": "", "th": "colspan rowspan", "td": "colspan rowspan",
+	"video": "src poster controls width height", "audio": "src controls", "source": "src type",
+}
+
+// mailTags и mailAttrs — старая разметка, без которой письма разваливаются.
+var (
+	mailTags  = map[string]string{"font": "color size face", "center": "", "big": "", "tt": ""}
+	mailAttrs = map[string]bool{"width": true, "height": true, "align": true, "valign": true, "bgcolor": true,
+		"border": true, "cellpadding": true, "cellspacing": true, "colspan": true, "rowspan": true}
+)
+
+// htmlDrop выбрасываются вместе с содержимым.
+var htmlDrop = map[string]bool{
+	"script": true, "style": true, "iframe": true, "object": true, "noscript": true, "template": true, "svg": true,
+	"math": true, "title": true, "textarea": true, "select": true, "xmp": true, "noembed": true, "noframes": true, "applet": true,
+}
+
+var htmlVoid = map[string]bool{"br": true, "hr": true, "img": true, "source": true}
+
+// htmlNoNest: новый такой тег закрывает предыдущий.
+var htmlNoNest = map[string]bool{"p": true, "li": true, "tr": true, "td": true, "th": true, "dt": true, "dd": true}
+
+var (
+	classOK   = regexp.MustCompile(`^[A-Za-z0-9 _-]{1,100}$`)
+	idOK      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,60}$`)
+	styleName = regexp.MustCompile(`^[a-z-]{2,40}$`)
+	styleBad  = regexp.MustCompile(`(?i)url\s*\(|expression|javascript|[@\\<>{}]|/\*`)
+	// siteStyles — оформление, которое ставит редактор.
+	siteStyles = map[string]bool{"text-align": true, "color": true, "background-color": true, "font-weight": true,
+		"font-style": true, "text-decoration": true, "width": true, "max-width": true, "float": true}
+)
+
+type htmlTok struct {
+	name  string
+	attrs [][2]string
+	close bool
+}
+
+func isTagSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' }
+
+// readTag разбирает тег в начале s и возвращает его длину. Имя пустое, если
+// тег не закончен: браузер такой тоже не показывает.
+func readTag(s string) (t htmlTok, n int, ok bool) {
+	i := 1
+	if i < len(s) && s[i] == '/' {
+		t.close = true
+		i++
+	}
+	if i >= len(s) || !(s[i] >= 'a' && s[i] <= 'z' || s[i] >= 'A' && s[i] <= 'Z') {
+		return t, 0, false
+	}
+	start := i
+	for i < len(s) && !isTagSpace(s[i]) && s[i] != '/' && s[i] != '>' {
+		i++
+	}
+	name := strings.ToLower(s[start:i])
+	for {
+		for i < len(s) && (isTagSpace(s[i]) || s[i] == '/') {
+			i++
+		}
+		if i >= len(s) {
+			return htmlTok{}, len(s), true
+		}
+		if s[i] == '>' {
+			t.name = name
+			return t, i + 1, true
+		}
+		start = i
+		i++
+		for i < len(s) && !isTagSpace(s[i]) && s[i] != '/' && s[i] != '>' && s[i] != '=' {
+			i++
+		}
+		key, val := strings.ToLower(s[start:i]), ""
+		for i < len(s) && isTagSpace(s[i]) {
+			i++
+		}
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isTagSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				start = i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				val = s[start:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				start = i
+				for i < len(s) && !isTagSpace(s[i]) && s[i] != '>' {
+					i++
+				}
+				val = s[start:i]
+			}
+		}
+		if len(t.attrs) < 40 {
+			t.attrs = append(t.attrs, [2]string{key, html.UnescapeString(val)})
+		}
+	}
+}
+
+// sanitizeHTML оставляет от src только безопасную разметку. mail: это письмо.
+func sanitizeHTML(src string, mail bool) string {
+	src = strings.Map(func(c rune) rune {
+		if c < 0x20 && c != '\n' && c != '\r' && c != '\t' || c == 0x7f {
+			return -1
+		}
+		return c
+	}, src)
+	var out strings.Builder
+	var open []string
+	text := func(s string) { out.WriteString(html.EscapeString(html.UnescapeString(s))) }
+	closeTo := func(k int) {
+		for j := len(open) - 1; j >= k; j-- {
+			out.WriteString("</" + open[j] + ">")
+		}
+		open = open[:k]
+	}
+	for i := 0; i < len(src); {
+		lt := strings.IndexByte(src[i:], '<')
+		if lt < 0 {
+			text(src[i:])
+			break
+		}
+		text(src[i : i+lt])
+		i += lt
+		rest := src[i:]
+		if strings.HasPrefix(rest, "<!--") {
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		if strings.HasPrefix(rest, "<!") || strings.HasPrefix(rest, "<?") {
+			end := strings.IndexByte(rest, '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			continue
+		}
+		t, n, ok := readTag(rest)
+		if !ok {
+			out.WriteString("&lt;")
+			i++
+			continue
+		}
+		i += n
+		if htmlDrop[t.name] {
+			if !t.close {
+				end := indexFoldASCII(src[i:], "</"+t.name)
+				if end < 0 {
+					break
+				}
+				i += end
+			}
+			continue
+		}
+		own, known := htmlTags[t.name]
+		if !known && mail {
+			own, known = mailTags[t.name]
+		}
+		if !known {
+			continue
+		}
+		if t.close {
+			for k := len(open) - 1; k >= 0; k-- {
+				if open[k] == t.name {
+					closeTo(k)
+					break
+				}
+			}
+			continue
+		}
+		if len(open) > 0 && htmlNoNest[t.name] && open[len(open)-1] == t.name {
+			closeTo(len(open) - 1)
+		}
+		out.WriteString("<" + t.name)
+		writeAttrs(&out, t, own, mail)
+		out.WriteString(">")
+		if !htmlVoid[t.name] && len(open) < 300 {
+			open = append(open, t.name)
+		}
+	}
+	closeTo(0)
+	return out.String()
+}
+
+func writeAttrs(out *strings.Builder, t htmlTok, own string, mail bool) {
+	allowed := strings.Fields(own)
+	seen := map[string]bool{}
+	blank := false
+	for _, at := range t.attrs {
+		k, v := at[0], at[1]
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		switch {
+		case k == "title" || k == "dir" || k == "lang":
+		case k == "class":
+			if mail || !classOK.MatchString(v) {
+				continue
+			}
+		case k == "style":
+			if v = cleanStyle(v, mail); v == "" {
+				continue
+			}
+		case mail && mailAttrs[k]:
+		case !slices.Contains(allowed, k):
+			continue
+		case k == "id":
+			if !idOK.MatchString(v) {
+				continue
+			}
+		case k == "target":
+			blank = true
+			continue
+		case k == "href" || k == "src" || k == "poster":
+			var ok bool
+			if v, ok = safeLink(v, k != "href"); !ok {
+				continue
+			}
+		case k == "controls" || k == "open":
+			v = k
+		}
+		out.WriteString(" " + k + `="` + html.EscapeString(v) + `"`)
+	}
+	if t.name == "a" && (blank || mail) {
+		out.WriteString(` target="_blank" rel="noopener noreferrer"`)
+	}
+}
+
+func cleanStyle(v string, mail bool) string {
+	var keep []string
+	for decl := range strings.SplitSeq(v, ";") {
+		k, val, ok := strings.Cut(decl, ":")
+		k, val = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(val)
+		if !ok || val == "" || !styleName.MatchString(k) || styleBad.MatchString(val) || (!mail && !siteStyles[k]) {
+			continue
+		}
+		keep = append(keep, k+": "+val)
+	}
+	return strings.Join(keep, "; ")
+}
+
+// safeLink пропускает адреса, которые нельзя превратить в запуск кода.
+// img: адрес картинки, для неё годятся ещё вложения письма и data:image.
+func safeLink(s string, img bool) (string, bool) {
+	s = strings.Map(func(c rune) rune {
+		if c < 0x20 || c == 0x7f {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(s))
+	if s == "" {
+		return "", false
+	}
+	i := strings.IndexAny(s, ":/?#")
+	if i < 0 || s[i] != ':' {
+		return s, true // адрес внутри сайта или //сервер/путь
+	}
+	switch strings.ToLower(s[:i]) {
+	case "http", "https":
+		return s, true
+	case "mailto", "tel", "sms", "tg", "whatsapp":
+		return s, !img
+	case "cid":
+		return s, img
+	case "data":
+		l := strings.ToLower(s[:min(len(s), 32)])
+		for _, t := range []string{"png", "jpeg", "gif", "webp"} {
+			if strings.HasPrefix(l, "data:image/"+t+";base64,") {
+				return s, img
+			}
+		}
+	}
+	return "", false
+}
+
+// cutText обрезает строку до n букв.
+func cutText(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
+// oneLine убирает переводы строк.
+func oneLine(s string, n int) string { return cutText(strings.Join(strings.Fields(s), " "), n) }
+
+// ============================================================================
+// САЙТ: то, что видит посетитель
+// ============================================================================
+
+type pubLink struct {
+	Title, URL string
+	On         bool
+}
+
+// pubCard — запись в ленте или найденная страница.
+type pubCard struct {
+	Title, URL, Excerpt, Cover, Date string
+	Tags                             []pubLink
+	Members                          bool
+}
+
+// pubView — данные для шаблонов сайта.
+type pubView struct {
+	S            siteSettings
+	Title        string // заголовок окна
+	Heading      string
+	Text         string
+	Desc         string
+	Image        string
+	Canonical    string
+	CSSVer       string
+	Head         template.HTML
+	Menu         []pubLink
+	User         *siteUser
+	CSRF         string
+	Page         *sitePage
+	Date         string
+	Tags         []pubLink
+	Home         bool
+	Body         template.HTML
+	List         []pubCard
+	Query        string
+	Newer, Older string
+	Ok, Err      string
+	Form         string // login | register | reset | newpass | account
+	Next, Email  string
+	NoIndex      bool
+	Insecure     bool // пароль пойдёт по сети открытым текстом
+	Year         int
+
+	sess *siteSession
+}
+
+// baseURL — адрес сайта для ссылок на этой же странице.
+func (a *siteApp) baseURL(r *http.Request) string {
+	if a.settings().Domain != "" {
+		return a.publicURL()
+	}
+	return schemeOf(r) + "://" + r.Host
+}
+
+func (a *siteApp) newView(r *http.Request, set siteSettings) *pubView {
+	p := path.Clean("/" + r.URL.Path)
+	v := &pubView{
+		S: set, Title: set.Name, Desc: set.Tagline, CSSVer: siteCSSVersion(set), Head: template.HTML(set.Head),
+		Canonical: a.baseURL(r) + (&url.URL{Path: p}).EscapedPath(), Year: time.Now().Year(),
+	}
+	if v.User, v.sess = a.currentUser(r); v.sess != nil {
+		v.CSRF = v.sess.CSRF
+	}
+	for _, m := range a.menu(set) {
+		v.Menu = append(v.Menu, pubLink{Title: m.Title, URL: m.URL, On: m.URL == p})
+	}
+	ip := clientIP(r)
+	v.Insecure = schemeOf(r) != "https" && ip.IsValid() && !ip.IsLoopback() && !ip.IsPrivate()
+	return v
+}
+
+// menu: из настроек, а если человек его не собрал, то из готовых страниц.
+func (a *siteApp) menu(set siteSettings) []menuItem {
+	if len(set.Menu) > 0 {
+		return set.Menu
+	}
+	var out []menuItem
+	pages := a.listPages("page", false)
+	slices.SortStableFunc(pages, func(x, y *sitePage) int { // главная, потом по порядку создания
+		if (x.ID == set.Home) != (y.ID == set.Home) {
+			if x.ID == set.Home {
+				return -1
+			}
+			return 1
+		}
+		return x.Created.Compare(y.Created)
+	})
+	for _, p := range pages {
+		if len(out) == 7 {
+			break
+		}
+		u := p.URL()
+		if p.ID == set.Home {
+			u = "/"
+		}
+		out = append(out, menuItem{Title: p.Title, URL: u})
+	}
+	if set.Home != "" && len(a.listPages("post", false)) > 0 {
+		out = append(out, menuItem{Title: "Блог", URL: "/blog"})
+	}
+	return out
+}
+
+func (a *siteApp) renderPublic(w http.ResponseWriter, code int, v *pubView, name string) {
+	cc := "no-cache"
+	if v.User != nil {
+		cc = "private, no-cache"
+	}
+	w.Header().Set("Cache-Control", cc)
+	w.Header().Add("Vary", "Cookie")
+	a.render(w, code, name, v)
+}
+
+func (a *siteApp) pubMessage(w http.ResponseWriter, r *http.Request, code int, title, text string) {
+	v := a.newView(r, a.settings())
+	v.Title, v.Heading, v.Text, v.NoIndex = title+" — "+v.S.Name, title, text, true
+	a.renderPublic(w, code, v, "s-msg")
+}
+
+func (a *siteApp) notFound(w http.ResponseWriter, r *http.Request) {
+	a.pubMessage(w, r, http.StatusNotFound, "Страница не найдена", "Возможно, её удалили или в адресе опечатка.")
+}
+
+func (a *siteApp) servePublic(w http.ResponseWriter, r *http.Request, p string, set siteSettings) {
+	switch p {
+	case "/login", "/register", "/logout", "/reset", "/confirm", "/account":
+		a.serveVisitor(w, r, p, set)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		a.pubMessage(w, r, http.StatusMethodNotAllowed, "Так не получится", "Эта страница только для чтения.")
+		return
+	}
+	switch p {
+	case "/robots.txt":
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "User-agent: *\nDisallow: /panel/\nDisallow: /mail/\nDisallow: /search\nDisallow: /login\nDisallow: /account\nSitemap: %s/sitemap.xml\n", a.baseURL(r))
+		return
+	case "/sitemap.xml":
+		a.serveSitemap(w, r, set)
+		return
+	case "/feed.xml":
+		a.serveFeed(w, r, set)
+		return
+	case "/favicon.ico":
+		http.Redirect(w, r, "/_/icon.svg", http.StatusFound)
+		return
+	}
+
+	if set.Domain != "" && strings.EqualFold(hostOnly(r.Host), "www."+set.Domain) {
+		http.Redirect(w, r, a.publicURL()+r.URL.RequestURI(), http.StatusMovedPermanently)
+		return
+	}
+
+	v := a.newView(r, set)
+	if p == "/search" {
+		a.showSearch(w, r, v)
+		return
+	}
+	if p == "/" {
+		if home := a.page(set.Home); home != nil && (!home.Hidden() || v.User.Staff()) {
+			a.showPage(w, r, v, home)
+			return
+		}
+		a.showList(w, r, v, a.listPages("post", false), "/")
+		return
+	}
+	if p == "/blog" {
+		v.Heading, v.Title = "Блог", "Блог — "+set.Name
+		a.showList(w, r, v, a.listPages("post", false), "/blog")
+		return
+	}
+	if tag, ok := strings.CutPrefix(p, "/tag/"); ok {
+		var posts []*sitePage
+		for _, pg := range a.listPages("post", false) {
+			if slices.ContainsFunc(pg.Tags, func(t string) bool { return strings.EqualFold(t, tag) }) {
+				posts = append(posts, pg)
+			}
+		}
+		if len(posts) == 0 {
+			a.notFound(w, r)
+			return
+		}
+		v.Heading, v.Title, v.NoIndex = "#"+tag, "#"+tag+" — "+set.Name, true
+		a.showList(w, r, v, posts, "/tag/"+url.PathEscape(tag))
+		return
+	}
+	var pg *sitePage
+	if slug, ok := strings.CutPrefix(p, "/blog/"); ok {
+		pg = a.findPage("post", slug)
+	} else {
+		pg = a.findPage("page", strings.TrimPrefix(p, "/"))
+	}
+	if pg == nil || (pg.Hidden() && !v.User.Staff()) {
+		a.notFound(w, r)
+		return
+	}
+	if pg.ID == set.Home {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	a.showPage(w, r, v, pg)
+}
+
+func (a *siteApp) showPage(w http.ResponseWriter, r *http.Request, v *pubView, pg *sitePage) {
+	if pg.Access == "members" && v.User == nil {
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.Path), http.StatusSeeOther)
+		return
+	}
+	v.Page, v.Heading, v.Title = pg, pg.Title, pg.Title+" — "+v.S.Name
+	if v.Home = pg.ID == v.S.Home; v.Home {
+		v.Title = v.S.Name
+		if v.S.Tagline != "" {
+			v.Title += " — " + v.S.Tagline
+		}
+	}
+	if pg.SEO != "" {
+		v.Desc = pg.SEO
+	} else if d := a.excerpt(pg, 200); d != "" {
+		v.Desc = d
+	}
+	if pg.Cover != "" {
+		v.Image = absoluteURL(a.baseURL(r), pg.Cover)
+	}
+	if pg.Kind == "post" {
+		v.Date, v.Tags = ruDate(pg.Published), tagLinks(pg.Tags)
+	}
+	v.Body = a.renderBody(r, pg.Body)
+	v.NoIndex = pg.Hidden() || pg.Access == "members"
+	if !pg.Hidden() && !v.User.Staff() && r.Method == http.MethodGet {
+		u := pg.URL()
+		if v.Home {
+			u = "/"
+		}
+		a.stats.hit(r, u)
+	}
+	a.renderPublic(w, http.StatusOK, v, "s-page")
+}
+
+func absoluteURL(base, u string) string {
+	if strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "//") {
+		return base + u
+	}
+	return u
+}
+
+func tagLinks(tags []string) []pubLink {
+	var out []pubLink
+	for _, t := range tags {
+		out = append(out, pubLink{Title: t, URL: "/tag/" + url.PathEscape(t)})
+	}
+	return out
+}
+
+func (a *siteApp) excerpt(pg *sitePage, n int) string {
+	if pg.Excerpt != "" {
+		return pg.Excerpt
+	}
+	body := shortcode.ReplaceAllString(pg.Body, " ")
+	return html.UnescapeString(plainText(body, n))
+}
+
+func (a *siteApp) card(pg *sitePage) pubCard {
+	c := pubCard{Title: pg.Title, URL: pg.URL(), Cover: pg.Cover, Members: pg.Access == "members", Tags: tagLinks(pg.Tags)}
+	if pg.Kind == "post" {
+		c.Date = ruDate(pg.Published)
+	}
+	if !c.Members || pg.Excerpt != "" {
+		c.Excerpt = a.excerpt(pg, 260) // текст закрытой страницы в ленту не попадает
+	}
+	return c
+}
+
+const postsPerPage = 10
+
+func (a *siteApp) showList(w http.ResponseWriter, r *http.Request, v *pubView, posts []*sitePage, base string) {
+	n, _ := strconv.Atoi(r.URL.Query().Get("p"))
+	n = min(max(n, 1), 1_000_000)
+	from := (n - 1) * postsPerPage
+	if from >= len(posts) && n > 1 {
+		a.notFound(w, r)
+		return
+	}
+	for _, pg := range posts[min(from, len(posts)):min(from+postsPerPage, len(posts))] {
+		v.List = append(v.List, a.card(pg))
+	}
+	switch {
+	case n == 2:
+		v.Newer = base
+	case n > 2:
+		v.Newer = fmt.Sprintf("%s?p=%d", base, n-1)
+	}
+	if len(posts) > from+postsPerPage {
+		v.Older = fmt.Sprintf("%s?p=%d", base, n+1)
+	}
+	v.Home = base == "/"
+	if !v.User.Staff() && r.Method == http.MethodGet {
+		a.stats.hit(r, path.Clean("/"+r.URL.Path))
+	}
+	a.renderPublic(w, http.StatusOK, v, "s-list")
+}
+
+func (a *siteApp) showSearch(w http.ResponseWriter, r *http.Request, v *pubView) {
+	v.Query = oneLine(r.URL.Query().Get("q"), 100)
+	v.Heading, v.Title, v.NoIndex, v.Form = "Поиск", "Поиск — "+v.S.Name, true, "search"
+	if v.Query != "" {
+		for _, pg := range a.search(v.Query, v.User != nil) {
+			v.List = append(v.List, a.card(pg))
+		}
+		if len(v.List) == 0 {
+			v.Text = "Ничего не нашлось."
+		}
+	}
+	a.renderPublic(w, http.StatusOK, v, "s-list")
+}
+
+// search находит страницы, где есть все слова запроса.
+func (a *siteApp) search(q string, members bool) []*sitePage {
+	words := strings.Fields(strings.ToLower(q))
+	type hit struct {
+		p     *sitePage
+		score int
+	}
+	var hits []hit
+	for _, kind := range []string{"page", "post"} {
+	next:
+		for _, p := range a.listPages(kind, false) {
+			if p.Access == "members" && !members {
+				continue
+			}
+			title := strings.ToLower(p.Title + " " + strings.Join(p.Tags, " "))
+			body := strings.ToLower(html.UnescapeString(plainText(p.Body, 0)))
+			score := 0
+			for _, w := range words {
+				switch {
+				case strings.Contains(title, w):
+					score += 10
+				case strings.Contains(body, w):
+					score++
+				default:
+					continue next
+				}
+			}
+			hits = append(hits, hit{p, score})
+		}
+	}
+	slices.SortStableFunc(hits, func(x, y hit) int { return y.score - x.score })
+	var out []*sitePage
+	for _, h := range hits[:min(len(hits), 50)] {
+		out = append(out, h.p)
+	}
+	return out
+}
+
+func (a *siteApp) serveSitemap(w http.ResponseWriter, r *http.Request, set siteSettings) {
+	base := a.baseURL(r)
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n" + `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n")
+	add := func(u string, t time.Time) {
+		fmt.Fprintf(&b, "<url><loc>%s</loc><lastmod>%s</lastmod></url>\n", html.EscapeString(base+u), t.UTC().Format("2006-01-02"))
+	}
+	for _, kind := range []string{"page", "post"} {
+		for _, p := range a.listPages(kind, false) {
+			switch {
+			case p.Access == "members":
+			case p.ID == set.Home:
+				add("/", p.Updated)
+			default:
+				add(p.URL(), p.Updated)
+			}
+		}
+	}
+	b.WriteString("</urlset>\n")
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func (a *siteApp) serveFeed(w http.ResponseWriter, r *http.Request, set siteSettings) {
+	base := a.baseURL(r)
+	var b strings.Builder
+	e := html.EscapeString
+	fmt.Fprintf(&b, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"+`<rss version="2.0"><channel><title>%s</title><link>%s/</link><description>%s</description><language>%s</language>`+"\n",
+		e(set.Name), e(base), e(set.Tagline), e(set.Lang))
+	for i, p := range a.listPages("post", false) {
+		if i == 20 {
+			break
+		}
+		c := a.card(p)
+		fmt.Fprintf(&b, "<item><title>%s</title><link>%s</link><guid>%s</guid><pubDate>%s</pubDate><description>%s</description></item>\n",
+			e(p.Title), e(base+c.URL), e(base+c.URL), p.Published.Format(time.RFC1123Z), e(c.Excerpt))
+	}
+	b.WriteString("</channel></rss>\n")
+	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+// shortcode — вставки в тексте страницы: [[form:…]], [[table:…]], [[posts:3]].
+var shortcode = regexp.MustCompile(`(?:<p>\s*)?\[\[(form|table|posts):([^\]\[<>]{1,80})\]\](?:\s*</p>)?`)
+
+func (a *siteApp) renderBody(r *http.Request, body string) template.HTML {
+	return template.HTML(shortcode.ReplaceAllStringFunc(body, func(m string) string {
+		sm := shortcode.FindStringSubmatch(m)
+		arg := strings.TrimSpace(html.UnescapeString(sm[2]))
+		switch sm[1] {
+		case "form":
+			return a.formHTML(arg, r.URL.Path)
+		case "table":
+			return a.tableHTML(arg)
+		}
+		n, _ := strconv.Atoi(arg)
+		var b strings.Builder
+		b.WriteString(`<ul class="posts">`)
+		posts := a.listPages("post", false)
+		for _, p := range posts[:min(max(n, 1), 20, len(posts))] {
+			fmt.Fprintf(&b, `<li><a href="%s">%s</a> <small>%s</small></li>`,
+				html.EscapeString(p.URL()), html.EscapeString(p.Title), ruDate(p.Published))
+		}
+		b.WriteString(`</ul>`)
+		return b.String()
+	}))
+}
+
+// tableHTML показывает таблицу базы, если владелец сделал её открытой.
+func (a *siteApp) tableHTML(name string) string {
+	res, err := a.sql.publicTable(name)
+	if err != nil {
+		return `<p class="muted">` + html.EscapeString(err.Error()) + `</p>`
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="scroll"><table><thead><tr>`)
+	for _, c := range res.Cols {
+		b.WriteString("<th>" + html.EscapeString(c) + "</th>")
+	}
+	b.WriteString("</tr></thead><tbody>")
+	for _, row := range res.Rows {
+		b.WriteString("<tr>")
+		for _, v := range row {
+			b.WriteString("<td>" + html.EscapeString(sqlText(v)) + "</td>")
+		}
+		b.WriteString("</tr>")
+	}
+	b.WriteString("</tbody></table></div>")
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Посетители: вход, регистрация, сброс пароля
+// ---------------------------------------------------------------------------
+
+const siteSessionTTL = 30 * 24 * time.Hour
+
+func (a *siteApp) serveVisitor(w http.ResponseWriter, r *http.Request, p string, set siteSettings) {
+	w.Header().Set("Cache-Control", "no-store")
+	post := r.Method == http.MethodPost
+	if !post && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		a.pubMessage(w, r, http.StatusMethodNotAllowed, "Так не получится", "Этот способ запроса не поддерживается.")
+		return
+	}
+	if post {
+		if err := a.cross.Check(r); err != nil {
+			a.pubMessage(w, r, http.StatusForbidden, "Запрос отклонён", "Форма отправлена с другого сайта.")
+			return
+		}
+	}
+	v := a.newView(r, set)
+	v.NoIndex = true
+	v.Ok, v.Err = a.takeNote(w, r)
+	done := func(title string) {
+		v.Title, v.Heading = title+" — "+set.Name, title
+		a.render(w, http.StatusOK, "s-auth", v)
+	}
+	slow := func() bool {
+		if a.actions.allow(clientIP(r)) {
+			return false
+		}
+		v.Err = "Слишком много попыток. Подождите минуту."
+		return true
+	}
+
+	switch p {
+	case "/login":
+		v.Form, v.Next = "login", localNext(r.FormValue("next"), "/account")
+		if v.User != nil {
+			http.Redirect(w, r, v.Next, http.StatusSeeOther)
+			return
+		}
+		if post {
+			u, err := a.login(r, r.FormValue("email"), r.FormValue("password"))
+			if err == nil {
+				err = a.startSession(w, r, cookieSite, siteSession{UID: u.ID}, siteSessionTTL)
+			}
+			if err == nil {
+				if u.Staff() && v.Next == "/account" {
+					v.Next = "/panel/"
+				}
+				http.Redirect(w, r, v.Next, http.StatusSeeOther)
+				return
+			}
+			v.Err, v.Email = err.Error(), cutText(r.FormValue("email"), 200)
+		}
+		done("Вход")
+
+	case "/register":
+		if !set.Register {
+			a.pubMessage(w, r, http.StatusNotFound, "Регистрация закрыта", "Владелец сайта не принимает новых участников.")
+			return
+		}
+		v.Form = "register"
+		if post && !slow() {
+			u, err := a.register(r)
+			switch {
+			case err != nil:
+				v.Err, v.Email = err.Error(), cutText(r.FormValue("email"), 200)
+			case u == nil || !u.Confirmed:
+				v.Form, v.Ok = "", "Мы отправили письмо со ссылкой. Откройте её, чтобы закончить регистрацию."
+			default:
+				if err := a.startSession(w, r, cookieSite, siteSession{UID: u.ID}, siteSessionTTL); err == nil {
+					http.Redirect(w, r, "/account", http.StatusSeeOther)
+					return
+				}
+			}
+		}
+		done("Регистрация")
+
+	case "/confirm":
+		// Ссылка не сгорает: почтовые фильтры открывают её раньше человека.
+		u := a.tokenUser("confirm", r.FormValue("t"), false)
+		if u == nil || u.Blocked {
+			a.pubMessage(w, r, http.StatusBadRequest, "Ссылка устарела", "Зарегистрируйтесь ещё раз или сбросьте пароль.")
+			return
+		}
+		u.Confirmed = true
+		if err := a.saveUser(u); err != nil {
+			a.lg.Errorf("подтверждение e-mail: %v", err)
+		}
+		a.note(w, true, "E-mail подтверждён. Теперь можно войти.")
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+
+	case "/reset":
+		a.visitorReset(w, r, v, post, slow, done)
+
+	case "/logout":
+		if post && v.sess != nil && secureTokenEqual(r.FormValue("csrf"), v.CSRF) {
+			a.endSession(w, r, cookieSite)
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+
+	case "/account":
+		if v.User == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		v.Form = "account"
+		if post {
+			if !secureTokenEqual(r.FormValue("csrf"), v.CSRF) {
+				v.Err = "Страница устарела, повторите."
+			} else if err := a.changeAccount(r, v.User, v.sess); err != nil {
+				v.Err = err.Error()
+			} else {
+				v.Ok = "Сохранено."
+			}
+		}
+		done("Мой профиль")
+	}
+}
+
+// register создаёт участника. Без ошибки и без пользователя — если это робот.
+func (a *siteApp) register(r *http.Request) (*siteUser, error) {
+	if r.FormValue("website") != "" { // поле скрыто от людей
+		return nil, nil
+	}
+	pass := r.FormValue("password")
+	if err := checkPassword(pass); err != nil {
+		return nil, err
+	}
+	u := &siteUser{
+		Email: r.FormValue("email"), Name: oneLine(r.FormValue("name"), 80),
+		Role: "member", Hash: hashPassword(pass), Confirmed: !a.mailReady(),
+	}
+	if err := a.saveUser(u); err != nil {
+		return nil, err
+	}
+	if u.Confirmed {
+		return u, nil
+	}
+	tok, err := a.newToken("confirm", u.ID, 72*time.Hour)
+	if err == nil {
+		err = a.sendMail(u.Email, "Подтвердите e-mail: "+a.settings().Name,
+			fmt.Sprintf("Здравствуйте!\n\nЧтобы закончить регистрацию на сайте «%s», откройте ссылку:\n%s/confirm?t=%s\n\nЕсли вы не регистрировались, просто удалите это письмо.\n",
+				a.settings().Name, a.publicURL(), tok), nil)
+	}
+	if err != nil {
+		a.lg.Errorf("письмо о регистрации: %v", err)
+		return nil, errors.New("Не удалось отправить письмо. Попробуйте позже.")
+	}
+	return u, nil
+}
+
+// changeAccount меняет имя и, если задан новый, пароль.
+func (a *siteApp) changeAccount(r *http.Request, u *siteUser, sess *siteSession) error {
+	u.Name = oneLine(r.FormValue("name"), 80)
+	if pass := r.FormValue("password"); pass != "" {
+		if err := checkPassword(pass); err != nil {
+			return err
+		}
+		if !a.logins.allow(clientIP(r)) {
+			return errors.New("Слишком много попыток. Подождите минуту.")
+		}
+		if !basicAuthVerifier().verify(r.Context(), u.Email, r.FormValue("old"), u.Hash) {
+			return errors.New("Старый пароль не подошёл.")
+		}
+		u.Hash = hashPassword(pass)
+		a.dropSessions(u.ID, sess)
+	}
+	return a.saveUser(u)
+}
+
+func (a *siteApp) visitorReset(w http.ResponseWriter, r *http.Request, v *pubView, post bool, slow func() bool, done func(string)) {
+	v.Form = "reset"
+	if tok := r.FormValue("t"); tok != "" {
+		if a.tokenUser("reset", tok, false) == nil {
+			v.Err = "Ссылка устарела. Запросите новую."
+			done("Новый пароль")
+			return
+		}
+		v.Form = "newpass"
+		if post {
+			pass := r.FormValue("password")
+			err := checkPassword(pass)
+			if err == nil && pass != r.FormValue("password2") {
+				err = errors.New("Пароли не совпадают.")
+			}
+			if err != nil {
+				v.Err = err.Error()
+			} else if u := a.tokenUser("reset", tok, true); u != nil {
+				u.Hash, u.Confirmed = hashPassword(pass), true
+				if err := a.saveUser(u); err != nil {
+					v.Err = err.Error()
+				} else {
+					a.dropSessions(u.ID, nil)
+					a.note(w, true, "Пароль изменён. Войдите с новым.")
+					to := "/login"
+					if u.Staff() {
+						to = "/panel/login"
+					}
+					http.Redirect(w, r, to, http.StatusSeeOther)
+					return
+				}
+			}
+		}
+		done("Новый пароль")
+		return
+	}
+	if post && !slow() {
+		if !a.mailReady() {
+			v.Err = "Почта на сайте не включена, письмо отправить нельзя. Напишите владельцу сайта."
+		} else {
+			if u := a.userByEmail(r.FormValue("email")); u != nil && !u.Blocked {
+				if err := a.sendReset(u); err != nil {
+					a.lg.Errorf("сброс пароля: %v", err)
+				}
+			}
+			// Ответ один и тот же, чтобы по нему нельзя было узнать, чьи адреса есть в базе.
+			v.Form, v.Ok = "", "Если такой адрес у нас есть, мы отправили на него письмо со ссылкой."
+		}
+	}
+	done("Забыли пароль?")
+}
+
+func (a *siteApp) sendReset(u *siteUser) error {
+	link, err := a.resetLink(u, 2*time.Hour)
+	if err != nil {
+		return err
+	}
+	name := a.settings().Name
+	return a.sendMail(u.Email, "Новый пароль: "+name,
+		fmt.Sprintf("Здравствуйте!\n\nЧтобы задать новый пароль на сайте «%s», откройте ссылку (она работает два часа):\n%s\n\nЕсли вы этого не просили, ничего не делайте: старый пароль остаётся в силе.\n",
+			name, a.publicURL()+link), nil)
+}
+
+// resetLink — адрес страницы нового пароля (без имени сайта).
+func (a *siteApp) resetLink(u *siteUser, ttl time.Duration) (string, error) {
+	tok, err := a.newToken("reset", u.ID, ttl)
+	if err != nil {
+		return "", err
+	}
+	if u.Staff() {
+		return "/panel/reset?t=" + tok, nil
+	}
+	return "/reset?t=" + tok, nil
+}
+
+// ownerReset: в папку сайта положили файл reset.txt, значит владелец забыл
+// пароль. Писать в эту папку может только хозяин компьютера.
+func (a *siteApp) ownerReset() string {
+	if !a.takeResetFile() {
+		return ""
+	}
+	for _, u := range a.users() {
+		if u.Role != "admin" {
+			continue
+		}
+		u.Blocked = false
+		if err := a.saveUser(&u); err != nil {
+			a.lg.Errorf("сброс пароля владельца: %v", err)
+			return ""
+		}
+		link, err := a.resetLink(&u, 24*time.Hour)
+		if err != nil {
+			a.lg.Errorf("сброс пароля владельца: %v", err)
+			return ""
+		}
+		return link
+	}
+	return ""
+}
+
+// ============================================================================
+// ФОРМЫ
+// ============================================================================
+
+type formField struct {
+	Label    string   `json:"label"`
+	Type     string   `json:"type"` // text | textarea | email | tel | number | date | select | checkbox
+	Required bool     `json:"required"`
+	Options  []string `json:"options,omitempty"`
+}
+
+type siteForm struct {
+	ID      string      `json:"id"`
+	Title   string      `json:"title"`
+	Fields  []formField `json:"fields"`
+	Button  string      `json:"button"`
+	Thanks  string      `json:"thanks"`
+	Notify  string      `json:"notify"`
+	Created time.Time   `json:"created"`
+}
+
+type formValue struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// formEntry — одна отправленная заявка.
+type formEntry struct {
+	ID     string      `json:"id"`
+	Form   string      `json:"form"`
+	At     time.Time   `json:"at"`
+	Page   string      `json:"page"`
+	New    bool        `json:"new"`
+	Values []formValue `json:"values"`
+}
+
+var formTypes = [][2]string{{"text", "Строка"}, {"textarea", "Большой текст"}, {"email", "E-mail"}, {"tel", "Телефон"},
+	{"number", "Число"}, {"date", "Дата"}, {"select", "Выбор из списка"}, {"checkbox", "Галочка"}}
+
+func (a *siteApp) form(id string) *siteForm {
+	var f siteForm
+	if id == "" || a.db.Get("forms", id, &f) != nil {
+		return nil
+	}
+	f.ID = id
+	return &f
+}
+
+func (a *siteApp) forms() []siteForm {
+	var out []siteForm
+	for _, res := range a.db.Find("forms", dbQuery{}) {
+		var f siteForm
+		if json.Unmarshal(res.Doc, &f) == nil {
+			f.ID = res.ID
+			out = append(out, f)
+		}
+	}
+	slices.SortFunc(out, func(x, y siteForm) int { return strings.Compare(x.Title, y.Title) })
+	return out
+}
+
+func (a *siteApp) saveForm(f *siteForm) error {
+	if f.Title = oneLine(f.Title, 100); f.Title == "" {
+		return errors.New("Нужно название формы.")
+	}
+	var fields []formField
+	for _, fl := range f.Fields {
+		if fl.Label = oneLine(fl.Label, 100); fl.Label == "" {
+			continue
+		}
+		if !slices.ContainsFunc(formTypes, func(t [2]string) bool { return t[0] == fl.Type }) {
+			fl.Type = "text"
+		}
+		if fl.Type == "select" && len(fl.Options) == 0 {
+			return fmt.Errorf("У поля «%s» нет вариантов выбора.", fl.Label)
+		}
+		fields = append(fields, fl)
+	}
+	if f.Fields = fields; len(fields) == 0 || len(fields) > 40 {
+		return errors.New("В форме должно быть от 1 до 40 полей.")
+	}
+	if f.ID == "" {
+		base := slugify(f.Title)
+		if base == "" {
+			base = "form"
+		}
+		f.ID, f.Created = base, time.Now()
+		for n := 2; a.db.Exists("forms", f.ID); n++ {
+			f.ID = fmt.Sprintf("%s-%d", base, n)
+		}
+	}
+	_, err := a.db.Put("forms", f.ID, f)
+	return err
+}
+
+// entries — заявки формы, новые сверху. Пустое имя: все заявки.
+func (a *siteApp) entries(form string) []formEntry {
+	q := dbQuery{}
+	if form != "" {
+		q.Eq = map[string]string{"form": form}
+	}
+	var out []formEntry
+	for _, res := range a.db.Find("submissions", q) {
+		var e formEntry
+		if json.Unmarshal(res.Doc, &e) == nil {
+			e.ID = res.ID
+			out = append(out, e)
+		}
+	}
+	slices.SortFunc(out, func(x, y formEntry) int { return y.At.Compare(x.At) })
+	return out
+}
+
+func (a *siteApp) newEntries() int {
+	return len(a.db.Find("submissions", dbQuery{Eq: map[string]string{"new": "true"}}))
+}
+
+// formHTML — форма для вставки в страницу.
+func (a *siteApp) formHTML(id, page string) string {
+	f := a.form(id)
+	if f == nil {
+		return `<p class="muted">Формы «` + html.EscapeString(id) + `» нет.</p>`
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	var b bytes.Buffer
+	err := a.tpl.ExecuteTemplate(&b, "s-form", map[string]any{
+		"F": f, "Page": page, "Sig": ts + "." + a.sign("form", f.ID, ts),
+	})
+	if err != nil {
+		a.lg.Errorf("форма %s: %v", id, err)
+		return ""
+	}
+	return b.String()
+}
+
+func (a *siteApp) submitForm(w http.ResponseWriter, r *http.Request, id string) {
+	f := a.form(id)
+	if f == nil {
+		a.notFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	say := func(code int, title, text string) {
+		v := a.newView(r, a.settings())
+		v.Title, v.Heading, v.Text, v.NoIndex = title+" — "+v.S.Name, title, text, true
+		v.Next = localNext(r.FormValue("page"), "/")
+		a.renderPublic(w, code, v, "s-msg")
+	}
+	if err := a.cross.Check(r); err != nil {
+		say(http.StatusForbidden, "Запрос отклонён", "Форма отправлена с другого сайта.")
+		return
+	}
+	if !a.actions.allow(clientIP(r)) {
+		say(http.StatusTooManyRequests, "Слишком часто", "Подождите минуту и отправьте ещё раз.")
+		return
+	}
+	// Поле website скрыто от людей: его заполняют только роботы. Им отвечаем
+	// так же, но ничего не сохраняем.
+	if r.FormValue("website") == "" {
+		if err := a.takeEntry(r, f); err != nil {
+			say(http.StatusBadRequest, "Не отправлено", err.Error())
+			return
+		}
+	}
+	thanks := f.Thanks
+	if thanks == "" {
+		thanks = "Мы получили ваше сообщение."
+	}
+	say(http.StatusOK, "Спасибо!", thanks)
+}
+
+func (a *siteApp) takeEntry(r *http.Request, f *siteForm) error {
+	set := a.settings()
+	if set.Mode != "files" { // на загруженном готовом сайте подписи в форме нет
+		ts, sig, _ := strings.Cut(r.FormValue("sig"), ".")
+		at, err := strconv.ParseInt(ts, 10, 64)
+		age := time.Since(time.Unix(at, 0))
+		if err != nil || age > 24*time.Hour || !secureTokenEqual(sig, a.sign("form", f.ID, ts)) {
+			return errors.New("Форма открыта слишком давно. Вернитесь, обновите страницу и отправьте ещё раз.")
+		}
+		if age < 2*time.Second {
+			return errors.New("Слишком быстро. Подождите пару секунд и отправьте ещё раз.")
+		}
+	}
+	e := formEntry{Form: f.ID, At: time.Now(), New: true, Page: cutText(localNext(r.FormValue("page"), "/"), 300)}
+	reply, filled := "", false
+	for i, fl := range f.Fields {
+		limit := 300
+		if fl.Type == "textarea" {
+			limit = 5000
+		}
+		v := cutText(r.FormValue("f"+strconv.Itoa(i)), limit)
+		switch fl.Type {
+		case "checkbox":
+			if v != "" {
+				v = "да"
+			}
+		case "email":
+			if v != "" {
+				if v = addrOnly(v); v == "" {
+					return fmt.Errorf("В поле «%s» нужен правильный e-mail.", fl.Label)
+				}
+				reply = v
+			}
+		case "select":
+			if v != "" && !slices.Contains(fl.Options, v) {
+				return fmt.Errorf("В поле «%s» выберите вариант из списка.", fl.Label)
+			}
+		}
+		if v == "" && fl.Required {
+			return fmt.Errorf("Заполните поле «%s».", fl.Label)
+		}
+		filled = filled || (v != "" && fl.Type != "checkbox")
+		e.Values = append(e.Values, formValue{Label: fl.Label, Value: v})
+	}
+	if !filled {
+		return errors.New("Форма пустая.")
+	}
+	if _, err := a.db.Put("submissions", "", e); err != nil {
+		a.lg.Errorf("заявка не сохранилась: %v", err)
+		return errors.New("Не удалось сохранить сообщение. Попробуйте позже.")
+	}
+
+	to := f.Notify
+	if to == "" {
+		to = set.Notify
+	}
+	if to != "" && a.mailReady() {
+		var b strings.Builder
+		fmt.Fprintf(&b, "Форма «%s» на сайте «%s»\n%s, страница %s\n\n", f.Title, set.Name, ruDateTime(e.At), e.Page)
+		for _, v := range e.Values {
+			fmt.Fprintf(&b, "%s: %s\n", v.Label, v.Value)
+		}
+		var h map[string]string
+		if reply != "" {
+			h = map[string]string{"Reply-To": reply}
+		}
+		if err := a.sendMail(to, "Новая заявка: "+f.Title, b.String(), h); err != nil {
+			a.lg.Errorf("уведомление о заявке: %v", err)
+		}
+	}
+	return nil
+}
+
+// ============================================================================
+// СТАТИСТИКА
+//
+// Без cookie и без адресов: посетитель дня — это хеш адреса и браузера с
+// солью, которая живёт только в памяти и меняется каждый день.
+// ============================================================================
+
+type statsDay struct {
+	Day      string         `json:"day"`
+	Views    int            `json:"views"`
+	Visitors int            `json:"visitors"`
+	Pages    map[string]int `json:"pages,omitempty"`
+	Refs     map[string]int `json:"refs,omitempty"`
+}
+
+type statRow struct {
+	Name string
+	N    int
+	Pct  int // доля от первого места, для полоски
+}
+
+type siteStats struct {
+	app   *siteApp
+	mu    sync.Mutex
+	days  map[string]*statsDay
+	dirty map[string]bool
+	today string
+	salt  []byte
+	seen  map[uint64]struct{}
+}
+
+func newSiteStats(a *siteApp) *siteStats {
+	return &siteStats{app: a, days: map[string]*statsDay{}, dirty: map[string]bool{}}
+}
+
+const dayFormat = "2006-01-02"
+
+func (st *siteStats) load() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.days, st.dirty = map[string]*statsDay{}, map[string]bool{}
+	old := time.Now().AddDate(-2, 0, 0).Format(dayFormat)
+	for _, res := range st.app.db.Find("stats", dbQuery{}) {
+		d := new(statsDay)
+		if res.ID < old || json.Unmarshal(res.Doc, d) != nil {
+			_ = st.app.db.Delete("stats", res.ID)
+			continue
+		}
+		st.days[res.ID] = d
+	}
+}
+
+var botUA = regexp.MustCompile(`(?i)bot|crawl|spider|slurp|preview|monitor|curl|wget|python|go-http|java/|headless|scan|fetch|http`)
+
+func (st *siteStats) hit(r *http.Request, page string) {
+	ua := r.UserAgent()
+	if ua == "" || botUA.MatchString(ua) {
+		return
+	}
+	ref := ""
+	if u, err := url.Parse(r.Referer()); err == nil && u.Host != "" && !strings.EqualFold(u.Host, r.Host) {
+		ref = cutText(strings.TrimPrefix(strings.ToLower(u.Hostname()), "www."), 80)
+	}
+	day := time.Now().Format(dayFormat)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.today != day {
+		st.today, st.salt, st.seen = day, make([]byte, 16), map[uint64]struct{}{}
+		_, _ = rand.Read(st.salt)
+	}
+	d := st.days[day]
+	if d == nil {
+		d = &statsDay{Day: day}
+		st.days[day] = d
+	}
+	if d.Pages == nil {
+		d.Pages = map[string]int{}
+	}
+	if d.Refs == nil {
+		d.Refs = map[string]int{}
+	}
+	d.Views++
+	sum := sha256.Sum256([]byte(string(st.salt) + clientIP(r).String() + "|" + ua))
+	if key := binary.BigEndian.Uint64(sum[:8]); len(st.seen) < 500_000 {
+		if _, ok := st.seen[key]; !ok {
+			st.seen[key] = struct{}{}
+			d.Visitors++
+		}
+	}
+	count := func(m map[string]int, k string, limit int) {
+		if _, ok := m[k]; !ok && len(m) >= limit {
+			k = "(остальные)"
+		}
+		m[k]++
+	}
+	count(d.Pages, cutText(page, 200), 2000)
+	if ref != "" {
+		count(d.Refs, ref, 500)
+	}
+	st.dirty[day] = true
+}
+
+func (st *siteStats) flush() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for day := range st.dirty {
+		if _, err := st.app.db.Put("stats", day, st.days[day]); err != nil {
+			st.app.lg.Errorf("статистика: %v", err)
+			return
+		}
+		delete(st.dirty, day)
+	}
+}
+
+func (st *siteStats) loop(ctx context.Context) {
+	for sleepCtx(ctx, 30*time.Second) == nil {
+		st.flush()
+	}
+}
+
+// recent — последние n дней по порядку, пустые дни тоже.
+func (st *siteStats) recent(n int) []statsDay {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]statsDay, 0, n)
+	now := time.Now()
+	for i := n - 1; i >= 0; i-- {
+		day := now.AddDate(0, 0, -i).Format(dayFormat)
+		d := statsDay{Day: day}
+		if s := st.days[day]; s != nil {
+			d.Views, d.Visitors = s.Views, s.Visitors
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// top — самые частые страницы или источники за n дней.
+func (st *siteStats) top(n int, refs bool) []statRow {
+	st.mu.Lock()
+	sum := map[string]int{}
+	now := time.Now()
+	for i := range n {
+		if d := st.days[now.AddDate(0, 0, -i).Format(dayFormat)]; d != nil {
+			m := d.Pages
+			if refs {
+				m = d.Refs
+			}
+			for k, v := range m {
+				sum[k] += v
+			}
+		}
+	}
+	st.mu.Unlock()
+	out := make([]statRow, 0, len(sum))
+	for k, v := range sum {
+		out = append(out, statRow{Name: k, N: v})
+	}
+	slices.SortFunc(out, func(x, y statRow) int {
+		if x.N != y.N {
+			return y.N - x.N
+		}
+		return strings.Compare(x.Name, y.Name)
+	})
+	out = out[:min(len(out), 20)]
+	for i := range out {
+		out[i].Pct = out[i].N * 100 / out[0].N
+	}
+	return out
+}
+
+// ============================================================================
+// ФАЙЛЫ
+// ============================================================================
+
+type mediaFile struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	Path    string    `json:"path"`
+	Thumb   string    `json:"thumb,omitempty"`
+	Size    int64     `json:"size"`
+	Image   bool      `json:"image"`
+	Created time.Time `json:"created"`
+}
+
+func (m mediaFile) URL() string { return "/media/" + m.Path }
+
+// Preview — уменьшенная картинка; пусто, если это не картинка.
+func (m mediaFile) Preview() string {
+	switch {
+	case m.Thumb != "":
+		return "/media/" + m.Thumb
+	case m.Image:
+		return m.URL()
+	}
+	return ""
+}
+
+var mediaTypes = map[string]string{
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
+	".avif": "image/avif", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+	".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+	".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8", ".csv": "text/csv; charset=utf-8",
+	".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".odt": "application/vnd.oasis.opendocument.text", ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+	".zip": "application/zip", ".rar": "application/vnd.rar", ".7z": "application/x-7z-compressed",
+}
+
+func (a *siteApp) media() []mediaFile {
+	var out []mediaFile
+	for _, res := range a.db.Find("media", dbQuery{}) {
+		var m mediaFile
+		if json.Unmarshal(res.Doc, &m) == nil {
+			m.ID = res.ID
+			out = append(out, m)
+		}
+	}
+	slices.SortFunc(out, func(x, y mediaFile) int { return y.Created.Compare(x.Created) })
+	return out
+}
+
+func (a *siteApp) mediaPath(rel string) string {
+	return filepath.Join(a.dir, "media", filepath.FromSlash(rel))
+}
+
+// saveUpload сохраняет загруженный файл. Фотографии уменьшаются до 2400 точек,
+// и из них убираются служебные данные вместе с местом съёмки.
+func (a *siteApp) saveUpload(fh *multipart.FileHeader) (*mediaFile, error) {
+	name := path.Base(strings.ReplaceAll(fh.Filename, `\`, "/"))
+	ext := strings.ToLower(path.Ext(name))
+	ct, ok := mediaTypes[ext]
+	if !ok {
+		return nil, fmt.Errorf("«%s»: файлы этого вида загружать нельзя.", cutText(name, 60))
+	}
+	src, err := fh.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+
+	base := slugify(strings.TrimSuffix(name, path.Ext(name)))
+	if base == "" {
+		base = "file"
+	}
+	rel := time.Now().Format("2006/01") + "/" + base + "-" + randomID()[:6]
+	m := &mediaFile{ID: randomID(), Name: cutText(name, 150), Path: rel + ext, Image: strings.HasPrefix(ct, "image/"), Created: time.Now()}
+	full := a.mediaPath(m.Path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		return nil, err
+	}
+
+	var data io.Reader = src
+	if ct == "image/jpeg" || ct == "image/png" || ct == "image/gif" {
+		raw, err := io.ReadAll(io.LimitReader(src, 80<<20))
+		if err != nil {
+			return nil, err
+		}
+		photo, thumb, err := prepareImage(raw, ct == "image/jpeg")
+		if err != nil {
+			return nil, fmt.Errorf("«%s» не открывается как картинка: %v", cutText(name, 60), err)
+		}
+		if photo != nil {
+			raw = photo
+		}
+		if thumb != nil {
+			if err := os.WriteFile(a.mediaPath(rel+".t.jpg"), thumb, 0o640); err != nil {
+				return nil, err
+			}
+			m.Thumb = rel + ".t.jpg"
+		}
+		data = bytes.NewReader(raw)
+	}
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	if err != nil {
+		return nil, err
+	}
+	m.Size, err = io.Copy(f, data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		_, err = a.db.Put("media", m.ID, m)
+	}
+	if err != nil {
+		a.removeMediaFiles(*m)
+		return nil, err
+	}
+	return m, nil
+}
+
+func (a *siteApp) removeMediaFiles(m mediaFile) {
+	_ = os.Remove(a.mediaPath(m.Path))
+	if m.Thumb != "" {
+		_ = os.Remove(a.mediaPath(m.Thumb))
+	}
+}
+
+func (a *siteApp) deleteMedia(id string) error {
+	var m mediaFile
+	if err := a.db.Get("media", id, &m); err != nil {
+		return err
+	}
+	if err := a.db.Delete("media", id); err != nil {
+		return err
+	}
+	a.removeMediaFiles(m)
+	return nil
+}
+
+func (a *siteApp) serveMedia(w http.ResponseWriter, r *http.Request, p string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Только чтение", http.StatusMethodNotAllowed)
+		return
+	}
+	// os.Root не выпускает за пределы папки даже через ссылки.
+	root, err := os.OpenRoot(filepath.Join(a.dir, "media"))
+	if err != nil {
+		a.notFound(w, r)
+		return
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.FromSlash(strings.TrimPrefix(p, "/media/")))
+	if err != nil {
+		a.notFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		a.notFound(w, r)
+		return
+	}
+	h := w.Header()
+	ext := strings.ToLower(path.Ext(p))
+	ct, ok := mediaTypes[ext]
+	if !ok {
+		ct = "application/octet-stream"
+		h.Set("Content-Disposition", "attachment")
+	}
+	h.Set("Content-Type", ct)
+	if ext == ".svg" { // внутри SVG может быть скрипт
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox")
+	}
+	h.Set("Cache-Control", "public, max-age=31536000, immutable") // имя файла не повторяется
+	http.ServeContent(w, r, "", st.ModTime(), f)
+}
+
+// prepareImage проверяет картинку. photo — фотография, перезаписанная без
+// служебных данных (только для JPEG), thumb — превью, если картинка большая.
+func prepareImage(raw []byte, isJPEG bool) (photo, thumb []byte, err error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, errors.New("файл повреждён или это не картинка")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 80_000_000/cfg.Height {
+		return nil, nil, errors.New("слишком большой размер")
+	}
+	big := max(cfg.Width, cfg.Height) > 480
+	if !isJPEG && !big {
+		return nil, nil, nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, errors.New("файл повреждён")
+	}
+	encode := func(limit, orient int) []byte {
+		var b bytes.Buffer
+		if jpeg.Encode(&b, fitImage(img, orient, limit), &jpeg.Options{Quality: 86}) != nil {
+			return nil
+		}
+		return b.Bytes()
+	}
+	orient := 1
+	if isJPEG {
+		orient = jpegOrientation(raw)
+		photo = encode(2400, orient)
+	}
+	if big {
+		thumb = encode(480, orient)
+	}
+	return photo, thumb, nil
+}
+
+// fitImage поворачивает картинку по метке камеры и уменьшает её так, чтобы
+// большая сторона была не длиннее limit. Прозрачное становится белым.
+func fitImage(img image.Image, orient, limit int) *image.RGBA {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if orient >= 5 {
+		w, h = h, w
+	}
+	tw, th := w, h
+	if m := max(w, h); m > limit {
+		tw, th = max(1, w*limit/m), max(1, h*limit/m)
+	}
+	at := func(x, y int) (uint32, uint32, uint32, uint32) { return img.At(x, y).RGBA() }
+	if fast, ok := img.(image.RGBA64Image); ok {
+		at = func(x, y int) (uint32, uint32, uint32, uint32) {
+			c := fast.RGBA64At(x, y)
+			return uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
+		}
+	}
+	steps := min(4, max(1, (w+tw-1)/tw)) // сколько точек усредняется по каждой стороне
+	out := image.NewRGBA(image.Rect(0, 0, tw, th))
+	for y := range th {
+		for x := range tw {
+			var sr, sg, sb uint32
+			for sy := range steps {
+				for sx := range steps {
+					px, py := (x*steps+sx)*w/(tw*steps), (y*steps+sy)*h/(th*steps)
+					ux, uy := px, py
+					switch orient {
+					case 2:
+						ux = w - 1 - px
+					case 3:
+						ux, uy = w-1-px, h-1-py
+					case 4:
+						uy = h - 1 - py
+					case 5:
+						ux, uy = py, px
+					case 6:
+						ux, uy = py, w-1-px
+					case 7:
+						ux, uy = h-1-py, w-1-px
+					case 8:
+						ux, uy = h-1-py, px
+					}
+					cr, cg, cb, ca := at(b.Min.X+ux, b.Min.Y+uy)
+					white := 0xffff - ca
+					sr, sg, sb = sr+(cr+white)>>8, sg+(cg+white)>>8, sb+(cb+white)>>8
+				}
+			}
+			n := uint32(steps * steps)
+			i := out.PixOffset(x, y)
+			out.Pix[i], out.Pix[i+1], out.Pix[i+2], out.Pix[i+3] = uint8(sr/n), uint8(sg/n), uint8(sb/n), 0xff
+		}
+	}
+	return out
+}
+
+// jpegOrientation читает из EXIF, как камера держала кадр (1–8).
+func jpegOrientation(b []byte) int {
+	for i := 2; i+4 <= len(b) && b[i] == 0xff; {
+		marker, size := b[i+1], int(binary.BigEndian.Uint16(b[i+2:]))
+		if marker == 0xda || size < 2 || i+2+size > len(b) {
+			break
+		}
+		seg := b[i+4 : i+2+size]
+		if marker == 0xe1 && len(seg) > 16 && string(seg[:6]) == "Exif\x00\x00" {
+			t := seg[6:]
+			var bo binary.ByteOrder = binary.LittleEndian
+			if string(t[:2]) == "MM" {
+				bo = binary.BigEndian
+			}
+			off := int(bo.Uint32(t[4:]))
+			if off < 0 || off > len(t)-2 {
+				return 1
+			}
+			for k := range int(bo.Uint16(t[off:])) {
+				p := off + 2 + k*12
+				if p+12 > len(t) {
+					break
+				}
+				if bo.Uint16(t[p:]) == 0x0112 {
+					if o := int(bo.Uint16(t[p+8:])); o >= 1 && o <= 8 {
+						return o
+					}
+					break
+				}
+			}
+			return 1
+		}
+		i += 2 + size
+	}
+	return 1
+}
+
+// ============================================================================
+// СТИЛИ, ЗНАЧОК И ЗАПРОСЫ К БАЗЕ ИЗВНЕ
+// ============================================================================
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:5])
+}
+
+func siteCSSVersion(set siteSettings) string { return shortHash(siteCSS(set)) }
+
+var panelVersion = sync.OnceValue(func() string { return shortHash(panelCSS + panelJS) })
+
+func (a *siteApp) serveAsset(w http.ResponseWriter, r *http.Request, p string) {
+	body, ct, ver := "", "text/css; charset=utf-8", ""
+	switch p {
+	case "/_/site.css":
+		set := a.settings()
+		body, ver = siteCSS(set), siteCSSVersion(set)
+	case "/_/panel.css":
+		body, ver = panelCSS, panelVersion()
+	case "/_/panel.js":
+		body, ct, ver = panelJS, "text/javascript; charset=utf-8", panelVersion()
+	case "/_/icon.svg":
+		set := a.settings()
+		letter := strings.ToUpper(cutText(set.Name, 1))
+		body = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="` + set.Accent +
+			`"/><text x="32" y="45" font-family="system-ui,sans-serif" font-size="38" font-weight="700" text-anchor="middle" fill="#fff">` +
+			html.EscapeString(letter) + `</text></svg>`
+		ct = "image/svg+xml"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	if ver != "" && r.URL.Query().Get("v") == ver {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "no-cache")
+	}
+	_, _ = io.WriteString(w, body)
+}
+
+// apiKey — доступ к базе для своих программ. В базе лежит только хеш ключа.
+type apiKey struct {
+	Name    string    `json:"name"`
+	Write   bool      `json:"write"`
+	Created time.Time `json:"created"`
+	Used    time.Time `json:"used"`
+}
+
+// serveAPI выполняет SQL из запроса: POST {"sql": "...", "args": [...]},
+// Authorization: Bearer <ключ>.
+func (a *siteApp) serveAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	fail := func(code int, text string) { writeJSON(w, code, map[string]string{"error": text}) }
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		fail(http.StatusMethodNotAllowed, "нужен POST")
+		return
+	}
+	key := parseBearerToken(r.Header.Get("Authorization"))
+	var k apiKey
+	if key == "" || a.db.Get("apikeys", tokenKey(key), &k) != nil {
+		if !a.logins.allow(clientIP(r)) {
+			fail(http.StatusTooManyRequests, "слишком много попыток")
+			return
+		}
+		fail(http.StatusUnauthorized, "нужен ключ: Authorization: Bearer …")
+		return
+	}
+	var in struct {
+		SQL  string `json:"sql"`
+		Args []any  `json:"args"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 8<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&in); err != nil {
+		fail(http.StatusBadRequest, "не разобрать JSON: "+err.Error())
+		return
+	}
+	res, err := a.sql.Exec(in.SQL, in.Args, !k.Write)
+	if err != nil {
+		fail(http.StatusBadRequest, err.Error())
+		return
+	}
+	if time.Since(k.Used) > time.Hour {
+		k.Used = time.Now()
+		_, _ = a.db.Put("apikeys", tokenKey(key), k)
+	}
+	if res.Rows == nil {
+		res.Rows = [][]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"columns": res.Cols, "rows": res.Rows, "affected": res.Affected})
+}
+
+// ============================================================================
+// ПАНЕЛЬ УПРАВЛЕНИЯ
+// ============================================================================
+
+// panelCSP: свои скрипты только из файла /_/panel.js. Встроенный в страницу
+// скрипт браузер не выполнит, даже если кто-то сумеет его туда подсунуть.
+const panelCSP = "default-src 'self'; img-src 'self' data: https: http:; media-src 'self' https: http:; style-src 'self' 'unsafe-inline'; " +
+	"script-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+type panelTab struct {
+	Title, URL string
+	On         bool
+	N          int
+}
+
+// panelPage — данные шаблонов панели. То, что нужно одной странице, лежит в D.
+type panelPage struct {
+	S       siteSettings
+	Title   string
+	Ver     string
+	CSRF    string
+	Ok, Err string
+	User    *siteUser
+	Admin   bool
+	Tabs    []panelTab
+	D       map[string]any
+}
+
+// panelCtx — один запрос к панели от вошедшего человека.
+type panelCtx struct {
+	a    *siteApp
+	w    http.ResponseWriter
+	r    *http.Request
+	u    *siteUser
+	sess *siteSession
+	set  siteSettings
+	path string
+	post bool
+}
+
+type panelRoute struct {
+	path  string
+	title string // пункт меню; пустой — в меню не показывается
+	tab   string // какой пункт меню подсветить, если свой не показан
+	admin bool   // только для владельца
+	fn    func(*panelCtx)
+}
+
+func panelRoutes() []panelRoute {
+	return []panelRoute{
+		{"", "Обзор", "", false, (*panelCtx).home},
+		{"pages", "Страницы", "", false, (*panelCtx).pages},
+		{"posts", "Блог", "", false, (*panelCtx).pages},
+		{"edit", "", "pages", false, (*panelCtx).edit},
+		{"media", "Файлы", "", false, (*panelCtx).mediaPage},
+		{"upload", "", "media", false, (*panelCtx).uploadJSON},
+		{"entries", "Заявки", "", false, (*panelCtx).entriesPage},
+		{"form", "", "entries", true, (*panelCtx).formPage},
+		{"design", "Оформление", "", true, (*panelCtx).design},
+		{"data", "База данных", "", true, (*panelCtx).dataPage},
+		{"table", "", "data", true, (*panelCtx).tablePage},
+		{"sql", "", "data", true, (*panelCtx).sqlPage},
+		{"mail", "Почта", "", true, (*panelCtx).mailPage},
+		{"users", "Люди", "", true, (*panelCtx).usersPage},
+		{"stats", "Статистика", "", false, (*panelCtx).statsPage},
+		{"domain", "Домен и HTTPS", "", true, (*panelCtx).domainPage},
+		{"backup", "Бэкапы", "", true, (*panelCtx).backupPage},
+		{"settings", "Настройки", "", true, (*panelCtx).settingsPage},
+	}
+}
+
+func (a *siteApp) servePanel(w http.ResponseWriter, r *http.Request, p string) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", panelCSP)
+	h.Set("X-Robots-Tag", "noindex")
+	sub := strings.Trim(strings.TrimPrefix(p, "/panel"), "/")
+	post := r.Method == http.MethodPost
+	if !post && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Так не получится", http.StatusMethodNotAllowed)
+		return
+	}
+	if post {
+		if err := a.cross.Check(r); err != nil {
+			http.Error(w, "Запрос пришёл с другого сайта", http.StatusForbidden)
+			return
+		}
+	}
+	set := a.settings()
+	if !set.Ready {
+		a.panelSetup(w, r, post)
+		return
+	}
+	switch sub {
+	case "login":
+		a.panelLogin(w, r, post)
+		return
+	case "reset":
+		a.serveVisitor(w, r, "/reset", set)
+		return
+	}
+	u, sess := a.currentUser(r)
+	if !u.Staff() {
+		if r.Header.Get("X-Requested-With") != "" { // запрос из редактора
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Войдите в панель ещё раз."})
+			return
+		}
+		to := "/panel/login"
+		if sub != "" && !post {
+			to += "?next=" + url.QueryEscape(r.URL.RequestURI())
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+		return
+	}
+	c := &panelCtx{a: a, w: w, r: r, u: u, sess: sess, set: set, path: sub, post: post}
+	if post {
+		if err := r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+			c.back("/panel/"+sub, errors.New("Не удалось принять данные: файл слишком большой или связь прервалась."), "")
+			return
+		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		if !secureTokenEqual(r.FormValue("csrf"), sess.CSRF) {
+			c.back("/panel/"+sub, errors.New("Страница устарела, повторите."), "")
+			return
+		}
+	}
+	if sub == "logout" {
+		if post {
+			a.endSession(w, r, cookieSite)
+		}
+		http.Redirect(w, r, "/panel/login", http.StatusSeeOther)
+		return
+	}
+	for _, rt := range panelRoutes() {
+		if rt.path != sub {
+			continue
+		}
+		if rt.admin && u.Role != "admin" {
+			c.back("/panel/", errors.New("Этот раздел открыт только владельцу сайта."), "")
+			return
+		}
+		rt.fn(c)
+		return
+	}
+	c.back("/panel/", errors.New("Такого раздела нет."), "")
+}
+
+func (c *panelCtx) val(k string) string { return strings.TrimSpace(c.r.FormValue(k)) }
+
+// show рисует страницу панели.
+func (c *panelCtx) show(tpl, title string, d map[string]any) {
+	v := &panelPage{S: c.a.settings(), Title: title, Ver: panelVersion(), CSRF: c.sess.CSRF, User: c.u, Admin: c.u.Role == "admin", D: d}
+	v.Ok, v.Err = c.a.takeNote(c.w, c.r)
+	if e, _ := d["Err"].(string); e != "" {
+		v.Err = e
+	}
+	tab := c.path
+	for _, rt := range panelRoutes() {
+		if rt.path == c.path && rt.title == "" {
+			tab = rt.tab
+		}
+	}
+	if t, _ := d["Tab"].(string); t != "" {
+		tab = t
+	}
+	for _, rt := range panelRoutes() {
+		if rt.title == "" || (rt.admin && !v.Admin) {
+			continue
+		}
+		n := 0
+		if rt.path == "entries" {
+			n = c.a.newEntries()
+		}
+		v.Tabs = append(v.Tabs, panelTab{Title: rt.title, URL: "/panel/" + rt.path, On: rt.path == tab, N: n})
+	}
+	c.a.render(c.w, http.StatusOK, tpl, v)
+}
+
+// back возвращает на страницу панели с сообщением.
+func (c *panelCtx) back(to string, err error, text string) {
+	if err != nil {
+		c.a.note(c.w, false, err.Error())
+	} else if text != "" {
+		c.a.note(c.w, true, text)
+	}
+	http.Redirect(c.w, c.r, to, http.StatusSeeOther)
+}
+
+func (a *siteApp) panelLogin(w http.ResponseWriter, r *http.Request, post bool) {
+	v := a.newView(r, a.settings())
+	v.Title, v.Heading, v.Form, v.NoIndex = "Вход в панель", "Вход в панель", "panel", true
+	v.Next = localNext(r.FormValue("next"), "/panel/")
+	if v.User.Staff() {
+		http.Redirect(w, r, v.Next, http.StatusSeeOther)
+		return
+	}
+	v.Ok, v.Err = a.takeNote(w, r)
+	if post {
+		u, err := a.login(r, r.FormValue("email"), r.FormValue("password"))
+		if err == nil && !u.Staff() {
+			err = errors.New("У этого человека нет доступа к панели.")
+		}
+		if err == nil {
+			err = a.startSession(w, r, cookieSite, siteSession{UID: u.ID}, siteSessionTTL)
+		}
+		if err == nil {
+			http.Redirect(w, r, v.Next, http.StatusSeeOther)
+			return
+		}
+		v.Err, v.Email = err.Error(), cutText(r.FormValue("email"), 200)
+	}
+	v.Text = a.dir // где лежит папка сайта: подсказка для забывшего пароль
+	ip := clientIP(r)
+	if !ip.IsLoopback() {
+		v.Text = ""
+	}
+	a.render(w, http.StatusOK, "p-login", v)
+}
+
+// ---------------------------------------------------------------------------
+// Мастер настройки
+// ---------------------------------------------------------------------------
+
+func (a *siteApp) panelSetup(w http.ResponseWriter, r *http.Request, post bool) {
+	d := map[string]any{"Ver": panelVersion(), "Key": r.FormValue("key"), "Name": r.FormValue("name"), "Tagline": r.FormValue("tagline"),
+		"Email": r.FormValue("email"), "Kind": r.FormValue("kind"), "Err": "", "NeedKey": false}
+	// Пока сайт не настроен, открыть мастер может только тот, кто видит окно
+	// программы: в нём напечатан адрес с ключом.
+	if !secureTokenEqual(r.FormValue("key"), a.setupKey) {
+		d["NeedKey"] = true
+		if r.FormValue("key") != "" {
+			d["Err"] = "Ключ не подошёл. Возьмите адрес из окна программы."
+		}
+		a.render(w, http.StatusForbidden, "p-setup", d)
+		return
+	}
+	if post {
+		u, err := a.finishSetup(r)
+		if err == nil {
+			err = a.startSession(w, r, cookieSite, siteSession{UID: u.ID}, siteSessionTTL)
+		}
+		if err == nil {
+			a.note(w, true, "Сайт готов. Теперь впишите свой текст в раздел «Страницы».")
+			http.Redirect(w, r, "/panel/", http.StatusSeeOther)
+			return
+		}
+		d["Err"] = err.Error()
+	}
+	a.render(w, http.StatusOK, "p-setup", d)
+}
+
+func (a *siteApp) finishSetup(r *http.Request) (*siteUser, error) {
+	a.setupMu.Lock()
+	defer a.setupMu.Unlock()
+	if a.settings().Ready {
+		return nil, errors.New("Сайт уже настроен.")
+	}
+	name, pass := oneLine(r.FormValue("name"), 80), r.FormValue("password")
+	switch {
+	case name == "":
+		return nil, errors.New("Напишите название сайта.")
+	case normEmail(r.FormValue("email")) == "":
+		return nil, errors.New("Укажите правильный e-mail: по нему вы будете входить.")
+	case pass != r.FormValue("password2"):
+		return nil, errors.New("Пароли не совпадают.")
+	}
+	if err := checkPassword(pass); err != nil {
+		return nil, err
+	}
+	u := a.userByEmail(r.FormValue("email")) // если прошлая попытка оборвалась
+	if u == nil {
+		u = &siteUser{Email: r.FormValue("email")}
+	}
+	u.Role, u.Hash, u.Confirmed, u.Blocked = "admin", hashPassword(pass), true, false
+	if err := a.saveUser(u); err != nil {
+		return nil, err
+	}
+	home, err := a.starterPages(r.FormValue("kind"), name)
+	if err != nil {
+		return nil, err
+	}
+	err = a.updateSettings(func(s *siteSettings) {
+		s.Ready, s.Name, s.Tagline = true, name, oneLine(r.FormValue("tagline"), 200)
+		s.Home, s.Notify = home, u.Email
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(setupKeyFile(a.dir))
+	return u, nil
+}
+
+// starterPages создаёт первые страницы и форму и возвращает главную.
+func (a *siteApp) starterPages(kind, name string) (string, error) {
+	contact := &siteForm{Title: "Обратная связь", Button: "Отправить", Thanks: "Мы ответим вам в ближайшее время.", Fields: []formField{
+		{Label: "Как вас зовут", Type: "text", Required: true},
+		{Label: "E-mail или телефон", Type: "text", Required: true},
+		{Label: "Сообщение", Type: "textarea", Required: true},
+	}}
+	if len(a.forms()) == 0 {
+		if err := a.saveForm(contact); err != nil {
+			return "", err
+		}
+	} else {
+		contact.ID = a.forms()[0].ID
+	}
+	form := "<p>[[form:" + contact.ID + "]]</p>"
+	add := func(p sitePage) (string, error) {
+		if old := a.findPage(p.Kind, slugify(p.Slug)); old != nil {
+			return old.ID, nil
+		}
+		err := a.savePage(&p)
+		return p.ID, err
+	}
+	var list []sitePage
+	switch kind {
+	case "blog":
+		list = []sitePage{
+			{Kind: "post", Slug: "pervaya-zapis", Title: "Первая запись", Body: "<p>Это первая запись. Измените её или удалите в панели, в разделе «Блог».</p>"},
+			{Kind: "page", Slug: "obo-mne", Title: "Обо мне", Body: "<p>Расскажите здесь о себе: кто вы и о чём пишете.</p>"},
+		}
+	case "empty":
+		list = []sitePage{{Kind: "page", Slug: "glavnaya", Title: "Главная", Body: "<p>Здесь пока пусто.</p>"}}
+	default:
+		list = []sitePage{
+			{Kind: "page", Slug: "glavnaya", Title: "Главная", Body: "<h1>" + htmlEscape(name) + "</h1>" +
+				"<p>Напишите здесь в двух предложениях, чем вы занимаетесь и кому это полезно.</p>" +
+				`<p><a class="btn" href="/kontakty">Связаться с нами</a></p>` +
+				"<h2>Что мы делаем</h2><ul><li>Первая услуга: что входит и сколько стоит.</li><li>Вторая услуга.</li><li>Третья услуга.</li></ul>" +
+				"<h2>Почему выбирают нас</h2><p>Расскажите об опыте, гарантиях и примерах работ.</p>"},
+			{Kind: "page", Slug: "o-nas", Title: "О нас", Body: "<p>Расскажите о себе или о компании: когда начали, кто работает, чем гордитесь.</p>"},
+			{Kind: "page", Slug: "kontakty", Title: "Контакты", Body: "<p>Телефон: …<br>Адрес: …<br>Часы работы: …</p><h2>Напишите нам</h2>" + form},
+		}
+	}
+	home := ""
+	for _, p := range list {
+		id, err := add(p)
+		if err != nil {
+			return "", err
+		}
+		if p.Slug == "glavnaya" {
+			home = id
+		}
+	}
+	return home, nil
+}
+
+// ---------------------------------------------------------------------------
+// Обзор
+// ---------------------------------------------------------------------------
+
+type statBar struct {
+	Title string
+	Views int
+	H     int // высота столбика в процентах
+}
+
+// bars готовит столбики графика посещений.
+func statBars(days []statsDay) (out []statBar, views, visitors int) {
+	top := 1
+	for _, d := range days {
+		top = max(top, d.Views)
+		views, visitors = views+d.Views, visitors+d.Visitors
+	}
+	for _, d := range days {
+		t, _ := time.Parse(dayFormat, d.Day)
+		out = append(out, statBar{H: d.Views * 100 / top, Views: d.Views,
+			Title: fmt.Sprintf("%d %s: просмотров %d, посетителей %d", t.Day(), ruMonths[t.Month()], d.Views, d.Visitors)})
+	}
+	return out, views, visitors
+}
+
+type panelTask struct{ Text, URL, Link string }
+
+func (c *panelCtx) home() {
+	bars, views, visitors := statBars(c.a.stats.recent(30))
+	var todo []panelTask
+	if c.u.Role == "admin" {
+		switch {
+		case c.set.Domain == "":
+			todo = append(todo, panelTask{"Сайт открывается только на этом компьютере и в его сети. Подключите домен, чтобы его видели все.", "/panel/domain", "Подключить домен"})
+		case !c.a.srv.certs.hasTrusted(c.set.Domain):
+			todo = append(todo, panelTask{"Домен подключён, но сайт работает без HTTPS: браузеры называют его небезопасным.", "/panel/domain", "Включить HTTPS"})
+		}
+		if c.set.Domain != "" && !c.set.MailOn {
+			todo = append(todo, panelTask{"Можно завести почту на своём домене, например info@" + c.set.Domain + ".", "/panel/mail", "Включить почту"})
+		}
+		if c.set.Domain != "" && c.set.MailOn && len(c.a.mbox.list()) == 0 {
+			todo = append(todo, panelTask{"Почта включена, но ящиков ещё нет.", "/panel/mail", "Создать ящик"})
+		}
+	}
+	if n := c.a.newEntries(); n > 0 {
+		todo = append(todo, panelTask{fmt.Sprintf("Новых заявок: %d.", n), "/panel/entries", "Посмотреть"})
+	}
+	last := "ещё не было"
+	if list := listBackups(c.a.srv.backupDir()); len(list) > 0 {
+		if t, err := time.Parse(time.RFC3339, fmt.Sprint(list[0]["modified"])); err == nil {
+			last = ruDateTime(t)
+		}
+	}
+	posts := c.a.listPages("post", true)
+	c.show("p-home", "Обзор", map[string]any{
+		"Bars": bars, "Views": views, "Visitors": visitors, "Todo": todo, "Backup": last, "URL": c.a.publicURL(),
+		"Pages": len(c.a.listPages("page", true)), "Posts": len(posts), "Files": c.a.db.Count("media"), "Dir": c.a.dir,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Страницы и блог
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) pages() {
+	kind, title := "page", "Страницы"
+	if c.path == "posts" {
+		kind, title = "post", "Блог"
+	}
+	if c.post {
+		p := c.a.page(c.val("id"))
+		if p == nil {
+			c.back("/panel/"+c.path, errors.New("Такой страницы уже нет."), "")
+			return
+		}
+		var err error
+		text := ""
+		switch c.val("do") {
+		case "delete":
+			if p.ID == c.set.Home {
+				err = errors.New("Это главная страница. Сначала сделайте главной другую.")
+			} else {
+				err, text = c.a.deletePage(p.ID), "Удалено."
+			}
+		case "home":
+			if c.u.Role != "admin" {
+				err = errors.New("Менять главную страницу может только владелец.")
+			} else {
+				err, text = c.a.updateSettings(func(s *siteSettings) { s.Home = p.ID }), "Теперь это главная страница."
+			}
+		case "copy":
+			cp := *p
+			cp.ID, cp.Draft, cp.Title, cp.Published = "", true, p.Title+" (копия)", time.Time{}
+			if p.Raw && c.u.Role != "admin" {
+				err = errors.New("На этой странице свой HTML, копировать её может только владелец.")
+			} else {
+				err, text = c.a.savePage(&cp), "Копия создана как черновик."
+			}
+		}
+		c.back("/panel/"+c.path, err, text)
+		return
+	}
+	c.show("p-pages", title, map[string]any{"Kind": kind, "Items": c.a.listPages(kind, true), "Home": c.set.Home, "Now": time.Now()})
+}
+
+func (c *panelCtx) edit() {
+	pg := &sitePage{Kind: "page", Draft: true}
+	if c.val("kind") == "post" {
+		pg.Kind = "post"
+	}
+	list := "/panel/pages"
+	if id := c.val("id"); id != "" {
+		old := c.a.page(id)
+		if old == nil {
+			c.back(list, errors.New("Такой страницы уже нет."), "")
+			return
+		}
+		cp := *old
+		pg = &cp
+	}
+	if pg.Kind == "post" {
+		list = "/panel/posts"
+	}
+	if pg.Raw && c.u.Role != "admin" {
+		c.back(list, errors.New("На этой странице свой HTML, менять её может только владелец."), "")
+		return
+	}
+	bad := ""
+	if c.post {
+		pg.Title, pg.Slug = oneLine(c.val("title"), 200), c.val("slug")
+		pg.Excerpt, pg.SEO = oneLine(c.val("excerpt"), 500), oneLine(c.val("seo"), 300)
+		pg.Cover, _ = safeLink(c.val("cover"), true)
+		pg.Access = ""
+		if c.val("access") == "members" {
+			pg.Access = "members"
+		}
+		pg.Tags = nil
+		for t := range strings.SplitSeq(c.val("tags"), ",") {
+			if t = oneLine(strings.Trim(t, " #/"), 40); t != "" && !slices.Contains(pg.Tags, t) && len(pg.Tags) < 20 {
+				pg.Tags = append(pg.Tags, t)
+			}
+		}
+		pg.Raw = c.u.Role == "admin" && c.val("raw") == "1"
+		pg.Body = c.r.FormValue("body")
+		if !pg.Raw {
+			pg.Body = sanitizeHTML(pg.Body, false)
+		}
+		pg.Draft = c.val("save") == "draft"
+		if t, err := time.ParseInLocation("2006-01-02T15:04", c.val("published"), time.Local); err == nil {
+			pg.Published = t
+		} else if c.val("published") == "" && pg.Draft {
+			pg.Published = time.Time{}
+		}
+		if pg.Author == "" {
+			pg.Author = c.u.Title()
+		}
+		if err := c.a.savePage(pg); err != nil {
+			bad = err.Error()
+		} else {
+			text := "Опубликовано."
+			switch {
+			case pg.Draft:
+				text = "Сохранено как черновик, посетители его не видят."
+			case pg.Hidden():
+				text = "Сохранено. Запись появится на сайте " + ruDateTime(pg.Published) + "."
+			}
+			c.back("/panel/edit?id="+pg.ID, nil, text)
+			return
+		}
+	}
+	title := "Новая страница"
+	switch {
+	case pg.ID != "" && pg.Kind == "post":
+		title = "Запись"
+	case pg.ID != "":
+		title = "Страница"
+	case pg.Kind == "post":
+		title = "Новая запись"
+	}
+	when := ""
+	if !pg.Published.IsZero() {
+		when = pg.Published.Local().Format("2006-01-02T15:04")
+	}
+	var tables []string
+	for _, t := range c.a.sql.Tables() {
+		if t.Public {
+			tables = append(tables, t.Name)
+		}
+	}
+	c.show("p-edit", title, map[string]any{"P": pg, "When": when, "List": list, "Err": bad, "Forms": c.a.forms(), "Tables": tables,
+		"Tab": strings.TrimPrefix(list, "/panel/"), "IsHome": pg.ID != "" && pg.ID == c.set.Home})
+}
+
+// ---------------------------------------------------------------------------
+// Файлы
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) mediaPage() {
+	if c.post {
+		if c.val("do") == "delete" {
+			c.back("/panel/media", c.a.deleteMedia(c.val("id")), "Файл удалён.")
+			return
+		}
+		n := 0
+		if c.r.MultipartForm != nil {
+			for _, fh := range c.r.MultipartForm.File["files"] {
+				if _, err := c.a.saveUpload(fh); err != nil {
+					c.back("/panel/media", err, "")
+					return
+				}
+				n++
+			}
+		}
+		if n == 0 {
+			c.back("/panel/media", errors.New("Сначала выберите файлы."), "")
+			return
+		}
+		c.back("/panel/media", nil, "Загружено файлов: "+strconv.Itoa(n)+".")
+		return
+	}
+	items := c.a.media()
+	if c.val("json") != "" { // окно выбора картинки в редакторе
+		out := []map[string]any{}
+		for _, m := range items[:min(len(items), 300)] {
+			out = append(out, map[string]any{"url": m.URL(), "thumb": m.Preview(), "name": m.Name, "image": m.Image})
+		}
+		writeJSON(c.w, http.StatusOK, out)
+		return
+	}
+	total := int64(0)
+	for _, m := range items {
+		total += m.Size
+	}
+	q := strings.ToLower(c.val("q"))
+	if q != "" {
+		items = slices.DeleteFunc(items, func(m mediaFile) bool { return !strings.Contains(strings.ToLower(m.Name), q) })
+	}
+	c.show("p-media", "Файлы", map[string]any{"Items": items[:min(len(items), 500)], "Total": humanBytes(total), "Q": c.val("q")})
+}
+
+// uploadJSON принимает файл прямо из редактора.
+func (c *panelCtx) uploadJSON() {
+	if !c.post || c.r.MultipartForm == nil || len(c.r.MultipartForm.File["files"]) == 0 {
+		writeJSON(c.w, http.StatusBadRequest, map[string]string{"error": "Файл не пришёл."})
+		return
+	}
+	m, err := c.a.saveUpload(c.r.MultipartForm.File["files"][0])
+	if err != nil {
+		writeJSON(c.w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(c.w, http.StatusOK, map[string]any{"url": m.URL(), "name": m.Name, "image": m.Image})
+}
+
+// ---------------------------------------------------------------------------
+// Заявки и формы
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) entriesPage() {
+	form := c.val("form")
+	here := "/panel/entries"
+	if form != "" {
+		here += "?form=" + url.QueryEscape(form)
+	}
+	if c.post {
+		id := c.val("id")
+		var e formEntry
+		switch c.val("do") {
+		case "read":
+			if err := c.a.db.Get("submissions", id, &e); err == nil {
+				e.New = !e.New
+				_, _ = c.a.db.Put("submissions", id, e)
+			}
+			c.back(here, nil, "")
+		case "readall":
+			list := c.a.entries(form) // до записи: внутри неё база занята
+			err := c.a.db.Tx(func(tx *dbTx) error {
+				for _, e := range list {
+					if e.New {
+						e.New = false
+						tx.Put("submissions", e.ID, e)
+					}
+				}
+				return nil
+			})
+			c.back(here, err, "Всё отмечено просмотренным.")
+		case "delete":
+			c.back(here, c.a.db.Delete("submissions", id), "Заявка удалена.")
+		case "dropform":
+			if c.u.Role != "admin" {
+				c.back(here, errors.New("Удалять формы может только владелец."), "")
+				return
+			}
+			c.back("/panel/entries", c.a.db.Delete("forms", id), "Форма удалена. Полученные через неё заявки остались.")
+		default:
+			c.back(here, nil, "")
+		}
+		return
+	}
+	all := c.a.entries(form)
+	if c.val("csv") != "" {
+		c.entriesCSV(all)
+		return
+	}
+	titles := map[string]string{}
+	forms := c.a.forms()
+	for _, f := range forms {
+		titles[f.ID] = f.Title
+	}
+	page := min(max(atoi(c.val("p")), 1), len(all)/50+1)
+	from := (page - 1) * 50
+	shown := all[from:min(from+50, len(all))]
+	older := ""
+	if from+50 < len(all) {
+		older = "/panel/entries?" + url.Values{"form": {form}, "p": {strconv.Itoa(page + 1)}}.Encode()
+	}
+	c.show("p-entries", "Заявки", map[string]any{"Forms": forms, "Form": form, "Items": shown, "Titles": titles, "Total": len(all), "Older": older})
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n > 1_000_000 {
+		return 0
+	}
+	return n
+}
+
+// csvCell не даёт Excel выполнить чужой текст как формулу.
+func csvCell(s string) string {
+	if s == "" {
+		return s
+	}
+	formula := s[0] == '=' || s[0] == '@' || s[0] == '\t' || s[0] == '\r'
+	if (s[0] == '+' || s[0] == '-') && len(s) > 1 && !strings.ContainsRune("0123456789 (", rune(s[1])) {
+		formula = true
+	}
+	if formula {
+		return "'" + s
+	}
+	return s
+}
+
+// sendCSV отдаёт таблицу файлом, который Excel откроет сразу по-русски.
+func (c *panelCtx) sendCSV(name string, rows [][]string) {
+	h := c.w.Header()
+	h.Set("Content-Type", "text/csv; charset=utf-8")
+	h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name + ".csv"}))
+	_, _ = io.WriteString(c.w, "\ufeff")
+	w := csv.NewWriter(c.w)
+	w.Comma, w.UseCRLF = ';', true
+	for _, row := range rows {
+		for i := range row {
+			row[i] = csvCell(row[i])
+		}
+		if w.Write(row) != nil {
+			return
+		}
+	}
+	w.Flush()
+}
+
+func (c *panelCtx) entriesCSV(list []formEntry) {
+	var labels []string
+	for _, e := range list {
+		for _, v := range e.Values {
+			if !slices.Contains(labels, v.Label) {
+				labels = append(labels, v.Label)
+			}
+		}
+	}
+	rows := [][]string{append([]string{"Когда", "Форма", "Страница"}, labels...)}
+	for _, e := range list {
+		row := make([]string, 3+len(labels))
+		row[0], row[1], row[2] = e.At.Local().Format("02.01.2006 15:04"), e.Form, e.Page
+		for _, v := range e.Values {
+			row[3+slices.Index(labels, v.Label)] = v.Value
+		}
+		rows = append(rows, row)
+	}
+	c.sendCSV("Заявки", rows)
+}
+
+func (c *panelCtx) formPage() {
+	f := &siteForm{Button: "Отправить", Fields: []formField{{Label: "Имя", Type: "text", Required: true}, {Label: "E-mail", Type: "email", Required: true}, {Label: "Сообщение", Type: "textarea"}}}
+	if id := c.val("id"); id != "" {
+		if f = c.a.form(id); f == nil {
+			c.back("/panel/entries", errors.New("Такой формы нет."), "")
+			return
+		}
+	}
+	bad := ""
+	if c.post {
+		f.Title, f.Button, f.Thanks = c.val("title"), oneLine(c.val("button"), 40), cutText(c.val("thanks"), 500)
+		f.Notify, f.Fields = c.val("notify"), nil
+		if f.Button == "" {
+			f.Button = "Отправить"
+		}
+		types, req, opts := c.r.Form["type"], c.r.Form["req"], c.r.Form["options"]
+		at := func(list []string, i int) string {
+			if i < len(list) {
+				return list[i]
+			}
+			return ""
+		}
+		for i, label := range c.r.Form["label"] {
+			fl := formField{Label: label, Type: at(types, i), Required: at(req, i) == "1"}
+			for o := range strings.SplitSeq(at(opts, i), ",") {
+				if o = oneLine(o, 100); o != "" && fl.Type == "select" && !slices.Contains(fl.Options, o) {
+					fl.Options = append(fl.Options, o)
+				}
+			}
+			f.Fields = append(f.Fields, fl)
+		}
+		var err error
+		if f.Notify != "" {
+			if f.Notify = normEmail(f.Notify); f.Notify == "" {
+				err = errors.New("Адрес для уведомлений записан неправильно.")
+			}
+		}
+		if err == nil {
+			err = c.a.saveForm(f)
+		}
+		if err == nil {
+			c.back("/panel/form?id="+url.QueryEscape(f.ID), nil, "Форма сохранена.")
+			return
+		}
+		bad = err.Error()
+	}
+	title := "Новая форма"
+	if f.ID != "" {
+		title = "Форма"
+	}
+	c.show("p-form", title, map[string]any{"F": f, "Types": formTypes, "Err": bad, "Mode": c.set.Mode, "MailOn": c.a.mailReady()})
+}
+
+// ---------------------------------------------------------------------------
+// Оформление
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) design() {
+	if c.post {
+		var menu []menuItem
+		urls := c.r.Form["menu_url"]
+		for i, t := range c.r.Form["menu_title"] {
+			if t = oneLine(t, 60); t == "" || i >= len(urls) {
+				continue
+			}
+			u, ok := safeLink(urls[i], false)
+			if !ok {
+				c.back("/panel/design", fmt.Errorf("У пункта меню «%s» неправильный адрес.", t), "")
+				return
+			}
+			menu = append(menu, menuItem{Title: t, URL: u})
+		}
+		logo, _ := safeLink(c.val("logo"), true)
+		err := c.a.updateSettings(func(s *siteSettings) {
+			s.Menu, s.Logo = menu, logo
+			s.Footer, s.CSS, s.Head = cutText(c.val("footer"), 2000), cutText(c.r.FormValue("css"), 50_000), cutText(c.r.FormValue("head"), 50_000)
+			if t := c.val("theme"); slices.ContainsFunc(siteThemes, func(x siteTheme) bool { return x.ID == t }) {
+				s.Theme = t
+			}
+			if f := c.val("font"); siteFonts[f] != "" {
+				s.Font = f
+			}
+			if hexColor.MatchString(c.val("accent")) {
+				s.Accent = c.val("accent")
+			}
+		})
+		c.back("/panel/design", err, "Оформление сохранено.")
+		return
+	}
+	links := []menuItem{{Title: "Главная", URL: "/"}, {Title: "Блог", URL: "/blog"}, {Title: "Поиск", URL: "/search"}}
+	for _, p := range c.a.listPages("page", false) {
+		if p.ID != c.set.Home {
+			links = append(links, menuItem{Title: p.Title, URL: p.URL()})
+		}
+	}
+	c.show("p-design", "Оформление", map[string]any{"Themes": siteThemes, "Menu": c.a.menu(c.set), "Auto": len(c.set.Menu) == 0, "Links": links})
+}
+
+// ---------------------------------------------------------------------------
+// Люди
+// ---------------------------------------------------------------------------
+
+var roleTitles = map[string]string{"admin": "Владелец", "editor": "Редактор", "member": "Участник"}
+
+func (c *panelCtx) usersPage() {
+	const here = "/panel/users"
+	if !c.post {
+		c.show("p-users", "Люди", map[string]any{"Items": c.a.users(), "Roles": roleTitles, "Me": c.u.ID, "Register": c.set.Register})
+		return
+	}
+	role := c.val("role")
+	if c.val("do") == "create" {
+		u := &siteUser{Email: c.val("email"), Name: oneLine(c.val("name"), 80), Role: role, Confirmed: true}
+		pass := c.r.FormValue("password")
+		err := checkPassword(pass)
+		switch {
+		case roleTitles[role] == "":
+			err = errors.New("Выберите роль.")
+		case c.a.userByEmail(u.Email) != nil:
+			err = errors.New("Такой e-mail уже занят.")
+		}
+		if err == nil {
+			u.Hash = hashPassword(pass)
+			err = c.a.saveUser(u)
+		}
+		c.back(here, err, "Человек добавлен. Передайте ему пароль.")
+		return
+	}
+	u := c.a.userByID(c.val("id"))
+	if u == nil {
+		c.back(here, errors.New("Такого человека нет."), "")
+		return
+	}
+	last := u.Role == "admin" && c.a.otherAdmins(u.ID) == 0
+	lastErr := errors.New("Это единственный владелец. Сначала назначьте другого.")
+	switch c.val("do") {
+	case "role":
+		if roleTitles[role] == "" || (last && role != "admin") {
+			c.back(here, lastErr, "")
+			return
+		}
+		u.Role = role
+		c.back(here, c.a.saveUser(u), "Роль изменена.")
+	case "block":
+		if last && !u.Blocked {
+			c.back(here, lastErr, "")
+			return
+		}
+		if u.Blocked = !u.Blocked; u.Blocked {
+			c.a.dropSessions(u.ID, nil)
+		}
+		c.back(here, c.a.saveUser(u), "Сохранено.")
+	case "delete":
+		if last {
+			c.back(here, lastErr, "")
+			return
+		}
+		c.a.dropSessions(u.ID, nil)
+		c.back(here, c.a.db.Delete("users", u.ID), "Удалено.")
+	case "link":
+		link, err := c.a.resetLink(u, 24*time.Hour)
+		c.back(here, err, "Передайте человеку ссылку, по ней он задаст новый пароль (работает сутки): "+c.a.publicURL()+link)
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Статистика
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) statsPage() {
+	days := 30
+	if n := atoi(c.val("days")); n == 7 || n == 90 || n == 365 {
+		days = n
+	}
+	bars, views, visitors := statBars(c.a.stats.recent(days))
+	c.show("p-stats", "Статистика", map[string]any{"Days": days, "Periods": []int{7, 30, 90, 365}, "Bars": bars, "Views": views,
+		"Visitors": visitors, "Pages": c.a.stats.top(days, false), "Refs": c.a.stats.top(days, true)})
+}
+
+// ---------------------------------------------------------------------------
+// Настройки
+// ---------------------------------------------------------------------------
+
+func (c *panelCtx) settingsPage() {
+	const here = "/panel/settings"
+	if !c.post {
+		auto, can := autostartState()
+		exe, _ := os.Executable()
+		c.show("p-settings", "Настройки", map[string]any{"Autostart": auto, "CanAutostart": can, "Root": runtime.GOOS == "linux" && isRootUser(),
+			"Command": fmt.Sprintf("%s service -install -config %s", exe, c.a.srv.cfgPath), "Dir": c.a.dir, "Version": version,
+			"HasFiles": c.a.hasOwnSite(), "Service": os.Getenv("NOTIFY_SOCKET") != ""})
+		return
+	}
+	switch c.val("do") {
+	case "main":
+		notify := c.val("notify")
+		if notify != "" {
+			if notify = normEmail(notify); notify == "" {
+				c.back(here, errors.New("Адрес для уведомлений записан неправильно."), "")
+				return
+			}
+		}
+		name := oneLine(c.val("name"), 80)
+		if name == "" {
+			c.back(here, errors.New("Название сайта не может быть пустым."), "")
+			return
+		}
+		err := c.a.updateSettings(func(s *siteSettings) {
+			s.Name, s.Tagline, s.Notify = name, oneLine(c.val("tagline"), 200), notify
+			s.Register = c.val("register") == "1"
+			if l := c.val("lang"); slices.Contains([]string{"ru", "en", "uk", "be", "kk", "de", "fr", "es"}, l) {
+				s.Lang = l
+			}
+		})
+		c.back(here, err, "Сохранено.")
+	case "password":
+		u := c.u
+		err := c.a.changeAccount(c.r, u, c.sess)
+		if c.r.FormValue("password") == "" {
+			err = errors.New("Напишите новый пароль.")
+		}
+		c.back(here, err, "Пароль изменён. На других устройствах нужно войти заново.")
+	case "mode":
+		mode := "cms"
+		if c.val("mode") == "files" {
+			mode = "files"
+		}
+		if mode == "files" && !c.a.hasOwnSite() {
+			c.back(here, errors.New("Сначала загрузите архив с готовым сайтом."), "")
+			return
+		}
+		c.back(here, c.a.updateSettings(func(s *siteSettings) { s.Mode = mode }), "Сохранено.")
+	case "zip":
+		if c.r.MultipartForm == nil || len(c.r.MultipartForm.File["files"]) == 0 {
+			c.back(here, errors.New("Выберите архив zip."), "")
+			return
+		}
+		err := c.a.installZip(c.r.MultipartForm.File["files"][0])
+		if err == nil {
+			err = c.a.updateSettings(func(s *siteSettings) { s.Mode = "files" })
+		}
+		c.back(here, err, "Готовый сайт загружен и показан посетителям. Прежние страницы сохранились, к ним можно вернуться.")
+	case "autostart":
+		c.back(here, setAutostart(c.val("on") == "1", c.a.srv.cfgPath), "Сохранено.")
+	case "stop":
+		// Сервер сначала дождётся, пока уйдёт этот ответ.
+		c.show("p-stopped", "Сайт останавливается", map[string]any{"Service": os.Getenv("NOTIFY_SOCKET") != ""})
+		select {
+		case c.a.quit <- struct{}{}:
+		default:
+		}
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// siteRoot — папка загруженного готового сайта.
+func (a *siteApp) siteRoot() string {
+	for _, s := range a.srv.getConfig().Sites {
+		if s.Type == "cms" && s.Root != "" {
+			return s.Root
+		}
+	}
+	return filepath.Join(a.dir, "sites", "default", "current")
+}
+
+func (a *siteApp) hasOwnSite() bool { return fileExists(filepath.Join(a.siteRoot(), "index.html")) }
+
+// installZip распаковывает готовый сайт рядом с прежним и только потом
+// переключает посетителей на него.
+func (a *siteApp) installZip(fh *multipart.FileHeader) error {
+	src, err := fh.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(a.dir, "upload-*.zip")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = io.Copy(tmp, src)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	root := a.siteRoot()
+	rels := releasesDir(root)
+	dest := filepath.Join(rels, time.Now().Format("20060102-150405"))
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	if err := unpackZip(tmp.Name(), dest, 2<<30); err != nil {
+		_ = os.RemoveAll(dest)
+		return fmt.Errorf("Архив не распаковался: %v", err)
+	}
+	if !fileExists(filepath.Join(dest, "index.html")) {
+		// Часто сайт лежит внутри одной папки: поднимаем его на уровень выше.
+		ents, _ := os.ReadDir(dest)
+		ents = slices.DeleteFunc(ents, func(e fs.DirEntry) bool { return e.Name() == "__MACOSX" || strings.HasPrefix(e.Name(), ".") })
+		inner := ""
+		if len(ents) == 1 && ents[0].IsDir() {
+			inner = filepath.Join(dest, ents[0].Name())
+		}
+		if inner == "" || !fileExists(filepath.Join(inner, "index.html")) {
+			_ = os.RemoveAll(dest)
+			return errors.New("В архиве нет файла index.html — это не похоже на готовый сайт.")
+		}
+		up := dest + "-site"
+		if err := os.Rename(inner, up); err != nil {
+			_ = os.RemoveAll(dest)
+			return err
+		}
+		_ = os.RemoveAll(dest)
+		dest = up
+	}
+	if err := swapRelease(root, dest); err != nil {
+		_ = os.RemoveAll(dest)
+		return err
+	}
+	pruneReleases(rels, 5)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Запуск вместе с компьютером
+// ---------------------------------------------------------------------------
+
+// autostartFile — файл, который система выполняет при входе человека.
+func autostartFile() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch runtime.GOOS {
+	case "windows":
+		dir := os.Getenv("APPDATA")
+		if dir == "" {
+			return "", errors.New("не найдена папка автозагрузки")
+		}
+		return filepath.Join(dir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", appName+"-site.cmd"), nil
+	case "darwin":
+		return filepath.Join(home, "Library", "LaunchAgents", "local."+appName+"-site.plist"), nil
+	case "linux":
+		dir, err := os.UserConfigDir()
+		return filepath.Join(dir, "autostart", appName+"-site.desktop"), err
+	}
+	return "", errors.New("на этой системе автозапуск настраивается вручную")
+}
+
+// autostartState: включён ли автозапуск и можно ли его включить отсюда.
+func autostartState() (on, can bool) {
+	p, err := autostartFile()
+	if err != nil || (runtime.GOOS == "linux" && isRootUser()) {
+		return false, false
+	}
+	return fileExists(p), true
+}
+
+func setAutostart(on bool, cfgPath string) error {
+	p, err := autostartFile()
+	if err != nil {
+		return err
+	}
+	if !on {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if strings.Contains(exe, "go-build") {
+		return errors.New("Программа запущена из исходника и лежит во временной папке. Соберите её (webhost build) и запустите готовый файл.")
+	}
+	if strings.ContainsAny(exe+cfgPath, "\"`$%<>&\n") {
+		return errors.New("В пути к программе есть знаки, из-за которых автозапуск не сработает. Переместите её в папку с простым именем.")
+	}
+	text := ""
+	switch runtime.GOOS {
+	case "windows":
+		text = fmt.Sprintf("@chcp 65001 >nul\r\n@start \"\" /min \"%s\" run -config \"%s\"\r\n", exe, cfgPath)
+	case "darwin":
+		text = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.%s-site</string>
+<key>ProgramArguments</key><array><string>%s</string><string>run</string><string>-config</string><string>%s</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+`, appName, exe, cfgPath)
+	default:
+		esc := strings.NewReplacer(`\`, `\\`)
+		text = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=%s\nExec=\"%s\" run -config \"%s\"\nTerminal=false\n", appName, esc.Replace(exe), esc.Replace(cfgPath))
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(text), 0o644)
+}
+
+// ============================================================================
+// ПАНЕЛЬ: база данных
+// ============================================================================
+
+type keyRow struct {
+	ID string
+	apiKey
+}
+
+func (c *panelCtx) dataPage() {
+	const here = "/panel/data"
+	if !c.post {
+		type row struct {
+			sqlTable
+			Rows int
+		}
+		var tables []row
+		for _, t := range c.a.sql.Tables() {
+			tables = append(tables, row{t, c.a.sql.Count(t.Name)})
+		}
+		var keys []keyRow
+		for _, res := range c.a.db.Find("apikeys", dbQuery{SortBy: "name"}) {
+			k := keyRow{ID: res.ID}
+			if json.Unmarshal(res.Doc, &k.apiKey) == nil {
+				keys = append(keys, k)
+			}
+		}
+		c.show("p-data", "База данных", map[string]any{"Tables": tables, "Types": sqlTypes, "Keys": keys, "URL": c.a.publicURL()})
+		return
+	}
+	switch c.val("do") {
+	case "create":
+		var cols []string
+		types := c.r.Form["type"]
+		for i, name := range c.r.Form["col"] {
+			if name = strings.TrimSpace(name); name == "" || strings.EqualFold(name, "id") {
+				continue
+			}
+			t := "TEXT"
+			if i < len(types) && sqlTypeTitle(types[i]) != types[i] {
+				t = types[i]
+			}
+			cols = append(cols, sqlQuote(name)+" "+t)
+		}
+		if len(cols) == 0 {
+			c.back(here, errors.New("Нужен хотя бы один столбец."), "")
+			return
+		}
+		name := c.val("name")
+		_, err := c.a.sql.Exec("CREATE TABLE "+sqlQuote(name)+" ("+strings.Join(cols, ", ")+")", nil, false)
+		if err != nil {
+			c.back(here, err, "")
+			return
+		}
+		c.back("/panel/table?t="+url.QueryEscape(name), nil, "Таблица создана.")
+	case "csv":
+		name, n, err := c.importCSV()
+		if err != nil {
+			c.back(here, err, "")
+			return
+		}
+		c.back("/panel/table?t="+url.QueryEscape(name), nil, fmt.Sprintf("Таблица создана, строк: %d.", n))
+	case "key":
+		key := randomToken(30)
+		_, err := c.a.db.Put("apikeys", tokenKey(key), apiKey{Name: oneLine(c.val("name"), 60), Write: c.val("write") == "1", Created: time.Now()})
+		c.back(here, err, "Скопируйте ключ сейчас, второй раз он не показывается: "+key)
+	case "dropkey":
+		c.back(here, c.a.db.Delete("apikeys", c.val("id")), "Ключ удалён, программы с ним больше не войдут.")
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// importCSV создаёт таблицу из файла CSV. Первая строка — названия столбцов,
+// типы определяются по значениям.
+func (c *panelCtx) importCSV() (string, int, error) {
+	if c.r.MultipartForm == nil || len(c.r.MultipartForm.File["files"]) == 0 {
+		return "", 0, errors.New("Выберите файл CSV.")
+	}
+	fh := c.r.MultipartForm.File["files"][0]
+	f, err := fh.Open()
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 40<<20+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if len(raw) > 40<<20 {
+		return "", 0, errors.New("Файл слишком большой: можно до 40 МБ.")
+	}
+	text := strings.TrimPrefix(toUTF8(raw, ""), "\ufeff")
+	first, _, _ := strings.Cut(text, "\n")
+	comma := ','
+	for _, d := range []rune{';', '\t'} {
+		if strings.Count(first, string(d)) > strings.Count(first, string(comma)) {
+			comma = d
+		}
+	}
+	rd := csv.NewReader(strings.NewReader(text))
+	rd.Comma, rd.LazyQuotes, rd.FieldsPerRecord = comma, true, -1
+	rows, err := rd.ReadAll()
+	if err != nil {
+		return "", 0, fmt.Errorf("Файл не разобрался: %v", err)
+	}
+	if len(rows) < 2 {
+		return "", 0, errors.New("В файле нет строк с данными.")
+	}
+	name := c.val("name")
+	if name == "" {
+		name = strings.TrimSuffix(path.Base(strings.ReplaceAll(fh.Filename, `\`, "/")), path.Ext(fh.Filename))
+	}
+	var defs, cols []string
+	for i, h := range rows[0] {
+		h = sqlNameFrom(h, i, cols)
+		cols = append(cols, h)
+		defs = append(defs, sqlQuote(h)+" "+sqlGuessType(rows[1:], i))
+	}
+	if _, err := c.a.sql.Exec("CREATE TABLE "+sqlQuote(name)+" ("+strings.Join(defs, ", ")+")", nil, false); err != nil {
+		return "", 0, err
+	}
+	quoted := make([]string, len(cols))
+	for i, h := range cols {
+		quoted[i] = sqlQuote(h)
+	}
+	mark := "(" + strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", ") + ")"
+	total := 0
+	for part := range slices.Chunk(rows[1:], 2000) {
+		var marks []string
+		var args []any
+		for _, row := range part {
+			if len(row) == 1 && strings.TrimSpace(row[0]) == "" {
+				continue
+			}
+			marks = append(marks, mark)
+			for i := range cols {
+				var v any
+				if i < len(row) {
+					v = strings.TrimSpace(row[i])
+				}
+				args = append(args, v)
+			}
+		}
+		if len(marks) == 0 {
+			continue
+		}
+		res, err := c.a.sql.Exec("INSERT INTO "+sqlQuote(name)+" ("+strings.Join(quoted, ", ")+") VALUES "+strings.Join(marks, ", "), args, false)
+		if err != nil {
+			_, _ = c.a.sql.Exec("DROP TABLE "+sqlQuote(name), nil, false)
+			return "", 0, err
+		}
+		total += res.Affected
+	}
+	return name, total, nil
+}
+
+// sqlNameFrom делает из заголовка столбца годное и новое имя.
+func sqlNameFrom(s string, i int, used []string) string {
+	s = strings.Map(func(c rune) rune {
+		if c == '_' || c == '-' || c == ' ' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c > 0x7f && c != '\ufeff' && c != '№' {
+			return c
+		}
+		return ' '
+	}, s)
+	s = oneLine(s, 50)
+	if s == "" {
+		s = "столбец " + strconv.Itoa(i+1)
+	}
+	if strings.EqualFold(s, "id") {
+		s = "id из файла"
+	}
+	base := s
+	for n := 2; slices.ContainsFunc(used, func(u string) bool { return strings.EqualFold(u, s) }); n++ {
+		s = base + " " + strconv.Itoa(n)
+	}
+	return s
+}
+
+// sqlGuessType: целые, дробные, даты или текст. Номера вроде 007 и телефоны
+// остаются текстом.
+func sqlGuessType(rows [][]string, i int) string {
+	ints, nums, dates, n := true, true, true, 0
+	for _, row := range rows {
+		if i >= len(row) {
+			continue
+		}
+		s := strings.TrimSpace(row[i])
+		if s == "" {
+			continue
+		}
+		n++
+		v, ok := sqlNum(s)
+		if len(s) > 15 || s[0] == '+' || (len(s) > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9') {
+			ok = false
+		}
+		_, isInt := v.(int64)
+		ints, nums = ints && ok && isInt, nums && ok
+		_, isDate := sqlTime(s)
+		dates = dates && isDate
+	}
+	switch {
+	case n == 0:
+		return "TEXT"
+	case ints:
+		return "INTEGER"
+	case nums:
+		return "REAL"
+	case dates:
+		return "DATETIME"
+	}
+	return "TEXT"
+}
+
+type cellView struct {
+	Name, Type, Value string
+	Long              bool
+}
+
+func (c *panelCtx) tablePage() {
+	name := c.val("t")
+	t := c.a.sql.table(name)
+	if t == nil {
+		c.back("/panel/data", errors.New("Такой таблицы нет."), "")
+		return
+	}
+	here := "/panel/table?t=" + url.QueryEscape(t.Name)
+	q := sqlQuote(t.Name)
+	if c.post {
+		exec := func(sql string, args ...any) error {
+			_, err := c.a.sql.Exec(sql, args, false)
+			return err
+		}
+		switch c.val("do") {
+		case "row":
+			var cols, marks, sets []string
+			var args []any
+			for i, col := range t.Columns {
+				cols, marks = append(cols, sqlQuote(col.Name)), append(marks, "?")
+				sets = append(sets, sqlQuote(col.Name)+" = ?")
+				v := c.r.FormValue("c" + strconv.Itoa(i))
+				if col.Type == "TEXT" {
+					v = strings.ReplaceAll(v, "\r\n", "\n")
+				}
+				if v == "" {
+					args = append(args, nil)
+				} else {
+					args = append(args, v)
+				}
+			}
+			if len(cols) == 0 {
+				c.back(here, errors.New("В таблице нет столбцов."), "")
+				return
+			}
+			if id := atoi64(c.val("id")); id > 0 {
+				c.back(here, exec("UPDATE "+q+" SET "+strings.Join(sets, ", ")+" WHERE id = ?", append(args, id)...), "Строка сохранена.")
+				return
+			}
+			c.back(here, exec("INSERT INTO "+q+" ("+strings.Join(cols, ", ")+") VALUES ("+strings.Join(marks, ", ")+")", args...), "Строка добавлена.")
+		case "delrow":
+			c.back(here, exec("DELETE FROM "+q+" WHERE id = ?", atoi64(c.val("id"))), "Строка удалена.")
+		case "addcol":
+			typ := c.val("type")
+			if sqlTypeTitle(typ) == typ {
+				typ = "TEXT"
+			}
+			c.back(here, exec("ALTER TABLE "+q+" ADD COLUMN "+sqlQuote(c.val("name"))+" "+typ), "Столбец добавлен.")
+		case "dropcol":
+			c.back(here, exec("ALTER TABLE "+q+" DROP COLUMN "+sqlQuote(c.val("name"))), "Столбец удалён.")
+		case "public":
+			c.back(here, c.a.sql.SetPublic(t.Name, c.val("on") == "1"), "Сохранено.")
+		case "drop":
+			c.back("/panel/data", exec("DROP TABLE "+q), "Таблица удалена.")
+		default:
+			c.back(here, nil, "")
+		}
+		return
+	}
+
+	if c.val("csv") != "" {
+		res, err := c.a.sql.Exec("SELECT * FROM "+q, nil, true)
+		if err != nil {
+			c.back(here, err, "")
+			return
+		}
+		rows := [][]string{res.Cols}
+		for _, r := range res.Rows {
+			rows = append(rows, sqlTexts(r))
+		}
+		c.sendCSV(t.Name, rows)
+		return
+	}
+
+	const perPage = 50
+	find := oneLine(c.val("q"), 100)
+	where, args := "", []any(nil)
+	if find != "" {
+		var or []string
+		for _, col := range t.Columns {
+			or = append(or, sqlQuote(col.Name)+" LIKE ?")
+			args = append(args, "%"+find+"%")
+		}
+		where = " WHERE " + strings.Join(append(or, "id = "+strconv.FormatInt(max(atoi64(find), 0), 10)), " OR ")
+	}
+	count, err := c.a.sql.Exec("SELECT COUNT(*) FROM "+q+where, args, true)
+	if err != nil {
+		c.back("/panel/data", err, "")
+		return
+	}
+	total := int(count.Rows[0][0].(int64))
+	page := min(max(atoi(c.val("p")), 1), total/perPage+1)
+	res, err := c.a.sql.Exec(fmt.Sprintf("SELECT * FROM %s%s ORDER BY id DESC LIMIT %d OFFSET %d", q, where, perPage, (page-1)*perPage), args, true)
+	if err != nil {
+		c.back("/panel/data", err, "")
+		return
+	}
+	var rows [][]string
+	for _, r := range res.Rows {
+		rows = append(rows, sqlTexts(r))
+	}
+
+	// Строка, которую правят; для новой значения пустые.
+	edit := atoi64(c.val("edit"))
+	var cells []cellView
+	var vals []any
+	if edit > 0 {
+		one, err := c.a.sql.Exec("SELECT * FROM "+q+" WHERE id = ?", []any{edit}, true)
+		if err != nil || len(one.Rows) == 0 {
+			c.back(here, errors.New("Такой строки уже нет."), "")
+			return
+		}
+		vals = one.Rows[0][1:]
+	}
+	for i, col := range t.Columns {
+		v := cellView{Name: col.Name, Type: col.Type}
+		if vals != nil {
+			v.Value = sqlText(vals[i])
+		}
+		if col.Type == "DATETIME" && len(v.Value) >= 16 {
+			v.Value = strings.Replace(v.Value[:16], " ", "T", 1)
+		}
+		v.Long = len(v.Value) > 100 || strings.Contains(v.Value, "\n")
+		cells = append(cells, v)
+	}
+	link := func(n int) string {
+		return "/panel/table?" + url.Values{"t": {t.Name}, "q": {find}, "p": {strconv.Itoa(n)}}.Encode()
+	}
+	newer, older := "", ""
+	if page > 1 {
+		newer = link(page - 1)
+	}
+	if page*perPage < total {
+		older = link(page + 1)
+	}
+	c.show("p-table", t.Name, map[string]any{"T": t, "Cols": res.Cols, "Rows": rows, "Total": total, "Q": find, "Edit": edit,
+		"Cells": cells, "Newer": newer, "Older": older, "Types": sqlTypes, "New": c.val("new") != ""})
+}
+
+func atoi64(s string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	return n
+}
+
+func sqlTexts(row []any) []string {
+	out := make([]string, len(row))
+	for i, v := range row {
+		out[i] = sqlText(v)
+	}
+	return out
+}
+
+func (c *panelCtx) sqlPage() {
+	d := map[string]any{"SQL": "", "Done": false, "Err": ""}
+	if c.post {
+		src := c.r.FormValue("sql")
+		d["SQL"] = src
+		start := time.Now()
+		res, err := c.a.sql.Exec(src, nil, false)
+		if err != nil {
+			d["Err"] = err.Error()
+		} else {
+			var rows [][]string
+			for _, r := range res.Rows[:min(len(res.Rows), 500)] {
+				rows = append(rows, sqlTexts(r))
+			}
+			d["Done"], d["Cols"], d["Rows"], d["Note"] = true, res.Cols, rows, res.Note
+			d["Total"], d["Took"] = len(res.Rows), time.Since(start).Round(time.Millisecond).String()
+		}
+	}
+	var tables []sqlTable
+	tables = append(tables, c.a.sql.Tables()...)
+	d["Tables"] = tables
+	c.show("p-sql", "Запросы SQL", d)
+}
+
+// ============================================================================
+// ДОМЕН, HTTPS И ПОЧТОВЫЕ НАСТРОЙКИ
+// ============================================================================
+
+const dkimSelector = "wh"
+
+// cmsDomains — имена, на которые отвечает сайт.
+func cmsDomains(d string, www bool) []string {
+	out := []string{"localhost", "127.0.0.1", "*"}
+	if d == "" {
+		return out
+	}
+	if www {
+		out = append([]string{"www." + d}, out...)
+	}
+	return append([]string{d}, out...)
+}
+
+// cleanDomain: «https://www.Пример.рф/» → xn--e1afmkfd.xn--p1ai.
+func cleanDomain(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if _, rest, ok := strings.Cut(s, "://"); ok {
+		s = rest
+	}
+	s, _, _ = strings.Cut(s, "/")
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "www."), ".")
+	var labels []string
+	for l := range strings.SplitSeq(s, ".") {
+		if strings.ContainsFunc(l, func(c rune) bool { return c >= 0x80 }) {
+			l = "xn--" + punyLabel([]rune(l))
+		}
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return "", errors.New("Домен записан неправильно. Пример: moy-sait.ru")
+		}
+		labels = append(labels, l)
+	}
+	d := strings.Join(labels, ".")
+	if !validSNIHost(d) || !isPublicDomain(d) || strings.Contains(d, "_") {
+		return "", errors.New("Домен записан неправильно. Пример: moy-sait.ru")
+	}
+	return d, nil
+}
+
+// punyLabel кодирует часть имени не латиницей (RFC 3492).
+func punyLabel(in []rune) string {
+	const base, tmin, tmax, skew, damp = 36, 1, 26, 38, 700
+	digit := func(d int) byte {
+		if d < 26 {
+			return byte('a' + d)
+		}
+		return byte('0' + d - 26)
+	}
+	var out []byte
+	for _, c := range in {
+		if c < 0x80 {
+			out = append(out, byte(c))
+		}
+	}
+	plain := len(out)
+	done := plain
+	if plain > 0 {
+		out = append(out, '-')
+	}
+	n, delta, bias := rune(0x80), 0, 72
+	for done < len(in) {
+		next := rune(0x7fffffff)
+		for _, c := range in {
+			if c >= n && c < next {
+				next = c
+			}
+		}
+		delta += int(next-n) * (done + 1)
+		n = next
+		for _, c := range in {
+			if c < n {
+				delta++
+			}
+			if c != n {
+				continue
+			}
+			q := delta
+			for k := base; ; k += base {
+				t := min(max(k-bias, tmin), tmax)
+				if q < t {
+					break
+				}
+				out = append(out, digit(t+(q-t)%(base-t)))
+				q = (q - t) / (base - t)
+			}
+			out = append(out, digit(q))
+			d := delta / 2
+			if done == plain {
+				d = delta / damp
+			}
+			d += d / (done + 1)
+			k := 0
+			for d > (base-tmin)*tmax/2 {
+				d /= base - tmin
+				k += base
+			}
+			bias = k + (base-tmin+1)*d/(d+skew)
+			delta = 0
+			done++
+		}
+		delta++
+		n++
+	}
+	return string(out)
+}
+
+// dkimKey создаёт ключ для подписи писем, если его ещё нет.
+func (a *siteApp) dkimKey() (string, error) {
+	p := filepath.Join(a.dir, "certs", "dkim.pem")
+	if fileExists(p) {
+		return p, nil
+	}
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return "", err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		return "", err
+	}
+	return p, os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+}
+
+// dkimRecord — значение записи DNS с открытым ключом.
+func (a *siteApp) dkimRecord() (string, error) {
+	p, err := a.dkimKey()
+	if err != nil {
+		return "", err
+	}
+	k, err := loadRSAKey(p)
+	if err != nil {
+		return "", err
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	return "v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(der), nil
+}
+
+// applyNet записывает домен и почту в config.json и включает их.
+func (a *siteApp) applyNet(domain string, mailOn bool) error {
+	key := ""
+	if mailOn && domain != "" {
+		var err error
+		if key, err = a.dkimKey(); err != nil {
+			return err
+		}
+	}
+	name := strings.NewReplacer("<", "", ">", "", `"`, "", ",", "").Replace(a.settings().Name)
+	err := a.editConfig(func(cfg *Config) error {
+		for _, s := range cfg.Sites {
+			if s.Type != "cms" {
+				continue
+			}
+			if len(s.Domains) == 0 || s.Domains[0] != domain {
+				s.Domains = cmsDomains(domain, false)
+				s.TLS.ACME = s.TLS.ACME && domain != ""
+			}
+		}
+		cfg.Mail.Enabled = key != ""
+		if key != "" {
+			cfg.Mail.From, cfg.Mail.HELO = name+" <postmaster@"+domain+">", domain
+			cfg.Mail.DKIMDomain, cfg.Mail.DKIMSelector, cfg.Mail.DKIMKeyFile = domain, dkimSelector, key
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	err = a.updateSettings(func(s *siteSettings) { s.Domain, s.MailOn = domain, mailOn })
+	a.mx.apply()
+	return err
+}
+
+// externalIP узнаёт, под каким адресом этот компьютер виден из интернета.
+func externalIP(ctx context.Context) (string, error) {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "udp", "208.67.222.222:53")
+	}}
+	ips, err := r.LookupNetIP(ctx, "ip4", "myip.opendns.com.")
+	if err != nil || len(ips) == 0 {
+		return "", errors.New("Не удалось узнать внешний адрес. Посмотрите его в кабинете хостинга или провайдера и впишите сами.")
+	}
+	return ips[0].Unmap().String(), nil
+}
+
+type dnsRow struct {
+	Type, Name, Value, Why string
+	State                  string // "" не проверяли | ok | none | diff
+	Found                  string
+}
+
+// dnsRows — записи, которые нужны в DNS домена. check сверяет их с тем, что
+// там есть сейчас.
+func (a *siteApp) dnsRows(set siteSettings, check bool) []dnsRow {
+	d, ip := set.Domain, set.PublicIP
+	if ip == "" {
+		ip = "внешний адрес сервера"
+	}
+	rows := []dnsRow{
+		{Type: "A", Name: d, Value: ip, Why: "По этому имени открывается сайт."},
+		{Type: "A", Name: "www." + d, Value: ip, Why: "То же имя с www, по желанию."},
+	}
+	if set.MailOn {
+		rec, err := a.dkimRecord()
+		if err != nil {
+			a.lg.Errorf("ключ DKIM: %v", err)
+		}
+		rows = append(rows,
+			dnsRow{Type: "MX", Name: d, Value: "10 " + d, Why: "Куда приносить почту для домена."},
+			dnsRow{Type: "TXT", Name: d, Value: "v=spf1 a mx ~all", Why: "Кто имеет право слать письма от вашего имени."},
+			dnsRow{Type: "TXT", Name: dkimSelector + "._domainkey." + d, Value: rec, Why: "Ключ, которым проверяют подпись ваших писем."},
+			dnsRow{Type: "TXT", Name: "_dmarc." + d, Value: "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + d, Why: "Что делать с письмами, которые подделали под ваши."},
+		)
+		if set.PublicIP != "" {
+			rows = append(rows, dnsRow{Type: "PTR", Name: set.PublicIP, Value: d, Why: "Обратная запись. Её ставит не регистратор домена, а хостинг или провайдер. Без неё письма попадают в спам."})
+		}
+	}
+	if !check {
+		return rows
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range rows {
+		wg.Go(func() { rows[i].check(ctx) })
+	}
+	wg.Wait()
+	return rows
+}
+
+func (r *dnsRow) check(ctx context.Context) {
+	res := net.DefaultResolver
+	var found []string
+	var err error
+	switch r.Type {
+	case "A":
+		var ips []netip.Addr
+		ips, err = res.LookupNetIP(ctx, "ip4", r.Name+".")
+		for _, ip := range ips {
+			found = append(found, ip.Unmap().String())
+		}
+	case "MX":
+		var mxs []*net.MX
+		mxs, err = res.LookupMX(ctx, r.Name+".")
+		for _, m := range mxs {
+			found = append(found, fmt.Sprintf("%d %s", m.Pref, strings.TrimSuffix(m.Host, ".")))
+		}
+	case "TXT":
+		var txts []string
+		txts, err = res.LookupTXT(ctx, r.Name+".")
+		kind, _, _ := strings.Cut(strings.ReplaceAll(r.Value, ";", " "), " ") // v=spf1, v=DKIM1, v=DMARC1
+		for _, t := range txts {
+			if strings.HasPrefix(strings.ToLower(t), strings.ToLower(kind)) {
+				found = append(found, t)
+			}
+		}
+	case "PTR":
+		found, err = res.LookupAddr(ctx, r.Name)
+		for i := range found {
+			found[i] = strings.TrimSuffix(found[i], ".")
+		}
+	}
+	if len(found) == 0 {
+		r.State = "none"
+		if err != nil && !dnsMissing(err) {
+			r.Found = "DNS не ответил, попробуйте ещё раз"
+		}
+		return
+	}
+	r.Found, r.State = cutText(strings.Join(found, ", "), 300), "diff"
+	norm := func(s string) string { return strings.TrimSuffix(strings.ReplaceAll(s, " ", ""), ";") }
+	for _, f := range found {
+		same := norm(f) == norm(r.Value)
+		switch {
+		case r.Type == "MX":
+			_, host, _ := strings.Cut(f, " ")
+			_, want, _ := strings.Cut(r.Value, " ")
+			same = strings.EqualFold(host, want)
+		case r.Type == "A" && !strings.Contains(r.Value, "."): // внешний адрес ещё не указан
+			same = true
+		case r.Type == "TXT" && strings.HasPrefix(r.Value, "v=spf1"), r.Type == "TXT" && strings.HasPrefix(r.Value, "v=DMARC1"):
+			same = true // своя запись владельца может быть и другой
+		}
+		if same {
+			r.State = "ok"
+		}
+	}
+}
+
+func portOf(addr string) string {
+	if _, p, err := net.SplitHostPort(addr); err == nil {
+		return p
+	}
+	return ""
+}
+
+func (c *panelCtx) domainPage() {
+	const here = "/panel/domain"
+	cfg := c.a.srv.getConfig()
+	certs := c.a.srv.certs
+	if !c.post {
+		d := c.set.Domain
+		data := map[string]any{"Domain": d, "HTTP": portOf(cfg.Listen.HTTP), "HTTPS": portOf(cfg.Listen.HTTPS), "Email": c.u.Email,
+			"Checked": c.val("check") != "", "ACME": false, "Secure": false, "Note": "", "Until": "", "NAT": false, "TOS": cfg.ACME.AgreeTOS}
+		if d != "" {
+			data["Rows"] = c.a.dnsRows(c.set, c.val("check") != "")
+			for _, s := range cfg.Sites {
+				if s.Type == "cms" && s.TLS.ACME && cfg.ACME.Enabled {
+					data["ACME"] = true
+				}
+			}
+			if certs.hasTrusted(d) {
+				data["Secure"], data["Until"] = true, ruDate(certs.lookup(d).Leaf.NotAfter)
+			} else if note, ok := certs.acmeNote.Load(d); ok {
+				data["Note"] = note
+			}
+			if c.set.PublicIP != "" {
+				data["NAT"] = !slices.ContainsFunc(hostAddrs(), func(ip netip.Addr) bool { return ip.String() == c.set.PublicIP })
+			}
+		}
+		c.show("p-domain", "Домен и HTTPS", data)
+		return
+	}
+	switch c.val("do") {
+	case "save":
+		d, err := cleanDomain(c.val("domain"))
+		if err != nil {
+			c.back(here, err, "")
+			return
+		}
+		if c.set.PublicIP == "" {
+			for _, ip := range hostAddrs() { // на сервере внешний адрес виден сразу
+				if !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+					_ = c.a.updateSettings(func(s *siteSettings) { s.PublicIP = ip.String() })
+					break
+				}
+			}
+		}
+		typed := ""
+		if strings.HasPrefix(d, "xn--") || strings.Contains(d, ".xn--") {
+			typed = oneLine(strings.ToLower(c.val("domain")), 100)
+		}
+		err = c.a.applyNet(d, c.set.MailOn)
+		if err == nil {
+			err = c.a.updateSettings(func(s *siteSettings) { s.Typed = typed })
+		}
+		c.back(here, err, "Домен записан. Теперь добавьте записи из таблицы в настройках домена.")
+	case "remove":
+		c.back(here, c.a.applyNet("", false), "Домен отключён. Сайт открывается по адресу этого компьютера.")
+	case "ip":
+		ip := c.val("ip")
+		if ip == "" {
+			ctx, cancel := context.WithTimeout(c.r.Context(), 8*time.Second)
+			defer cancel()
+			var err error
+			if ip, err = externalIP(ctx); err != nil {
+				c.back(here, err, "")
+				return
+			}
+		}
+		addr := parseAddr(ip)
+		if !addr.Is4() {
+			c.back(here, errors.New("Адрес выглядит так: 203.0.113.10"), "")
+			return
+		}
+		c.back(here, c.a.updateSettings(func(s *siteSettings) { s.PublicIP = addr.String() }), "Внешний адрес: "+addr.String()+".")
+	case "https":
+		d := c.set.Domain
+		email := normEmail(c.val("email"))
+		switch {
+		case d == "":
+			c.back(here, errors.New("Сначала подключите домен."), "")
+			return
+		case c.val("agree") != "1" && !cfg.ACME.AgreeTOS:
+			c.back(here, errors.New("Нужно согласие с условиями Let's Encrypt."), "")
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.r.Context(), 8*time.Second)
+		defer cancel()
+		_, werr := net.DefaultResolver.LookupNetIP(ctx, "ip", "www."+d+".")
+		err := c.a.editConfig(func(cfg *Config) error {
+			cfg.ACME.Enabled, cfg.ACME.AgreeTOS = true, true
+			if email != "" {
+				cfg.ACME.Email = email
+			}
+			for _, s := range cfg.Sites {
+				if s.Type == "cms" {
+					s.TLS.Enabled, s.TLS.ACME = true, true
+					s.Domains = cmsDomains(d, werr == nil)
+				}
+			}
+			return nil
+		})
+		c.back(here, err, "Запросили сертификат. Обычно это занимает до минуты, потом обновите страницу.")
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Почта
+// ---------------------------------------------------------------------------
+
+type boxRow struct {
+	*mailBox
+	Addr   string
+	Count  int
+	Size   string
+	Unread int
+}
+
+func (c *panelCtx) mailPage() {
+	const here = "/panel/mail"
+	a, st := c.a, c.a.mbox
+	if !c.post {
+		var boxes []boxRow
+		for _, b := range st.list() {
+			n, size := st.usage(b.Local)
+			boxes = append(boxes, boxRow{b, st.address(b), n, humanBytes(size), st.unread(b.Local, "INBOX")})
+		}
+		m := a.srv.mail.config()
+		edit := st.box(c.val("edit"))
+		c.show("p-mail", "Почта", map[string]any{"Domain": c.set.Domain, "On": c.set.MailOn, "Boxes": boxes, "Edit": edit,
+			"Ports": a.mx.status(), "Queue": a.srv.mail.queueSnapshot(100), "Relay": m.Relay, "RelayUser": m.User})
+		return
+	}
+	switch c.val("do") {
+	case "on":
+		if c.set.Domain == "" {
+			c.back("/panel/domain", errors.New("Почте нужен домен. Сначала подключите его."), "")
+			return
+		}
+		c.back(here, a.applyNet(c.set.Domain, true), "Почта включена. Создайте ящик и добавьте почтовые записи в DNS: они в разделе «Домен и HTTPS».")
+	case "off":
+		c.back(here, a.applyNet(c.set.Domain, false), "Почта выключена. Письма сохранились.")
+	case "box":
+		b := mailBox{Local: c.val("local"), Name: c.val("name"), Forward: c.val("forward"),
+			Aliases: strings.FieldsFunc(c.val("aliases"), func(r rune) bool { return r == ',' || r == ' ' || r == ';' })}
+		if c.val("new") == "1" && st.box(strings.ToLower(b.Local)) != nil {
+			c.back(here, errors.New("Такой ящик уже есть."), "")
+			return
+		}
+		if old := st.box(b.Local); old != nil {
+			b.Sign = old.Sign
+		}
+		c.back(here, st.saveBox(b, c.r.FormValue("password")), "Ящик сохранён.")
+	case "dropbox":
+		c.back(here, st.deleteBox(c.val("local")), "Ящик и его письма удалены.")
+	case "open":
+		b := st.box(c.val("local"))
+		if b == nil {
+			c.back(here, errors.New("Такого ящика нет."), "")
+			return
+		}
+		if err := a.startSession(c.w, c.r, cookieMail, siteSession{Box: b.Local}, 12*time.Hour); err != nil {
+			c.back(here, err, "")
+			return
+		}
+		http.Redirect(c.w, c.r, "/mail", http.StatusSeeOther)
+	case "relay":
+		relay, user, pass := c.val("relay"), c.val("user"), c.r.FormValue("password")
+		if strings.ContainsAny(relay, " /<>") {
+			c.back(here, errors.New("Сервер записывается так: smtp.example.com:465"), "")
+			return
+		}
+		c.back(here, a.editConfig(func(cfg *Config) error {
+			cfg.Mail.Relay, cfg.Mail.User = relay, user
+			if pass != "" || relay == "" {
+				cfg.Mail.Password = pass
+			}
+			return nil
+		}), "Сохранено.")
+	case "flush":
+		go func() { _ = a.srv.mail.flush(context.Background()) }()
+		c.back(here, nil, "Пробуем отправить ещё раз.")
+	case "dropmail":
+		var m outgoingMail
+		id := c.val("id")
+		if a.db.Get(mailColl, id, &m) == nil {
+			a.dropRaw(m.RawFile)
+		}
+		c.back(here, a.db.Delete(mailColl, id), "Письмо убрано из очереди.")
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Бэкапы
+// ---------------------------------------------------------------------------
+
+func backupNameOK(name string) bool {
+	return name != "" && name == filepath.Base(name) && strings.HasPrefix(name, "backup-") && strings.HasSuffix(name, ".tar.gz")
+}
+
+func (c *panelCtx) backupPage() {
+	const here = "/panel/backup"
+	s := c.a.srv
+	dir := s.backupDir()
+	if !c.post {
+		if name := c.val("get"); name != "" {
+			if !backupNameOK(name) {
+				c.back(here, errors.New("Такого бэкапа нет."), "")
+				return
+			}
+			f, err := os.Open(filepath.Join(dir, name))
+			if err != nil {
+				c.back(here, errors.New("Такого бэкапа нет."), "")
+				return
+			}
+			defer f.Close()
+			h := c.w.Header()
+			h.Set("Content-Type", "application/gzip")
+			h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+			_, _ = io.Copy(c.w, f)
+			return
+		}
+		type row struct{ Name, Size, When string }
+		var rows []row
+		for _, b := range listBackups(dir) {
+			size, _ := b["size"].(int64)
+			t, _ := time.Parse(time.RFC3339, fmt.Sprint(b["modified"]))
+			rows = append(rows, row{fmt.Sprint(b["name"]), humanBytes(size), ruDateTime(t)})
+		}
+		cfg := s.getConfig().Backup
+		c.show("p-backup", "Бэкапы", map[string]any{"Rows": rows, "Dir": dir, "Auto": cfg.Enabled, "Keep": max(cfg.Keep, 1)})
+		return
+	}
+	name := c.val("name")
+	if do := c.val("do"); (do == "restore" || do == "delete") && (!backupNameOK(name) || !fileExists(filepath.Join(dir, name))) {
+		c.back(here, errors.New("Такого бэкапа нет."), "")
+		return
+	}
+	switch c.val("do") {
+	case "create":
+		_, err := s.makeBackup()
+		c.back(here, err, "Бэкап готов.")
+	case "delete":
+		c.back(here, os.Remove(filepath.Join(dir, name)), "Бэкап удалён.")
+	case "restore":
+		err := c.a.restoreFrom(name)
+		c.back(here, err, "Сайт восстановлен. То, что было до этого, сохранено отдельным бэкапом.")
+	case "upload":
+		if c.r.MultipartForm == nil || len(c.r.MultipartForm.File["files"]) == 0 {
+			c.back(here, errors.New("Выберите файл бэкапа."), "")
+			return
+		}
+		src, err := c.r.MultipartForm.File["files"][0].Open()
+		if err != nil {
+			c.back(here, err, "")
+			return
+		}
+		defer src.Close()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			c.back(here, err, "")
+			return
+		}
+		to := filepath.Join(dir, "backup-"+time.Now().Format("20060102-150405")+"_upload.tar.gz")
+		err = writeStreamAtomic(to, src, 0o600)
+		c.back(here, err, "Бэкап загружен. Теперь его можно восстановить.")
+	default:
+		c.back(here, nil, "")
+	}
+}
+
+// restoreFrom возвращает сайт к бэкапу. Бэкап может быть с другого компьютера:
+// папки и порты в его настройках заменяются здешними.
+func (a *siteApp) restoreFrom(name string) error {
+	s := a.srv
+	archive := filepath.Join(s.backupDir(), name)
+	work := archive + ".restoring" // сам архив может попасть под уборку старых
+	_ = os.Remove(work)
+	if os.Link(archive, work) != nil {
+		if err := copyFile(archive, work, 0o600); err != nil {
+			return err
+		}
+	}
+	defer os.Remove(work)
+	if _, err := s.makeBackup(); err != nil {
+		return fmt.Errorf("Не получилось сохранить текущий сайт, поэтому восстановление отменено: %v", err)
+	}
+	now := s.getConfig()
+	report, err := s.restoreBackup(work, true)
+	if report["config"] != nil {
+		s.editMu.Lock()
+		cerr := editConfigFile(s.cfgPath, func(cfg *Config) error {
+			moveConfig(cfg, a.dir)
+			cfg.Listen, cfg.Admin = now.Listen, now.Admin
+			return nil
+		})
+		s.editMu.Unlock()
+		if cerr == nil {
+			cerr = s.Reload()
+		}
+		if err == nil {
+			err = cerr
+		}
+	}
+	a.afterRestore()
+	return err
+}
+
+// moveConfig переписывает пути внутри старой папки данных на новую.
+func moveConfig(cfg *Config, dir string) {
+	old := strings.TrimRight(cfg.DataDir, `/\`)
+	fix := func(p *string) {
+		if rest, ok := strings.CutPrefix(*p, old); ok && old != "" && (rest == "" || rest[0] == '/' || rest[0] == '\\') {
+			*p = filepath.Join(dir, filepath.FromSlash(strings.ReplaceAll(rest, `\`, "/")))
+		}
+	}
+	fix(&cfg.Log.Dir)
+	fix(&cfg.Backup.Dir)
+	fix(&cfg.Mail.DKIMKeyFile)
+	for _, s := range cfg.Sites {
+		fix(&s.Root)
+		fix(&s.TLS.CertFile)
+		fix(&s.TLS.KeyFile)
+	}
+	cfg.DataDir = dir
+}
+
+// ============================================================================
+// БАЗА ДАННЫХ САЙТА
+//
+// Таблицы и SQL поверх встроенного хранилища: CREATE, ALTER, DROP, INSERT,
+// UPDATE, DELETE, SELECT с JOIN, GROUP BY, HAVING, ORDER BY, LIMIT. У каждой
+// таблицы есть столбец id, он заполняется сам. Строки лежат в памяти и в
+// журнале базы, поэтому это база на десятки тысяч строк, а не на миллионы.
+// ============================================================================
+
+const sqlSchemaColl = "sql_tables"
+
+type sqlColumn struct {
+	Name       string `json:"name"`
+	Type       string `json:"type"` // INTEGER | REAL | TEXT | BOOLEAN | DATE | DATETIME
+	NotNull    bool   `json:"not_null,omitempty"`
+	Unique     bool   `json:"unique,omitempty"`
+	Default    any    `json:"default,omitempty"`
+	DefaultNow bool   `json:"default_now,omitempty"`
+}
+
+type sqlTable struct {
+	Name    string      `json:"name"`
+	Columns []sqlColumn `json:"columns"` // без id
+	Next    int64       `json:"next"`
+	Public  bool        `json:"public,omitempty"` // можно показывать на страницах сайта
+}
+
+func (t *sqlTable) key() string  { return strings.ToLower(t.Name) }
+func (t *sqlTable) coll() string { return "t:" + t.key() }
+
+// column: номер столбца в строке; 0 — это id, -1 — такого нет.
+func (t *sqlTable) column(name string) int {
+	if strings.EqualFold(name, "id") {
+		return 0
+	}
+	for i, c := range t.Columns {
+		if strings.EqualFold(c.Name, name) {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+func (t *sqlTable) mustColumn(name string) int {
+	i := t.column(name)
+	if i < 0 {
+		panic(sqlErrorf("в таблице «%s» нет столбца «%s»", t.Name, name))
+	}
+	return i
+}
+
+func (t *sqlTable) doc(row []any) map[string]any {
+	m := map[string]any{}
+	for i, c := range t.Columns {
+		if row[i+1] != nil {
+			m[c.Name] = row[i+1]
+		}
+	}
+	return m
+}
+
+func (t *sqlTable) check(row []any) {
+	for i, c := range t.Columns {
+		if c.NotNull && row[i+1] == nil {
+			panic(sqlErrorf("столбец «%s» нельзя оставить пустым", c.Name))
+		}
+	}
+}
+
+func sqlRowKey(id int64) string { return fmt.Sprintf("%012d", id) }
+
+var sqlTypes = [][2]string{{"TEXT", "Текст"}, {"INTEGER", "Целое число"}, {"REAL", "Число с дробью"},
+	{"BOOLEAN", "Да/нет"}, {"DATE", "Дата"}, {"DATETIME", "Дата и время"}}
+
+func sqlTypeTitle(t string) string {
+	for _, x := range sqlTypes {
+		if x[0] == t {
+			return x[1]
+		}
+	}
+	return t
+}
+
+// sqlResult — ответ на запрос.
+type sqlResult struct {
+	Cols     []string
+	Rows     [][]any
+	Affected int
+	LastID   int64
+	Note     string
+}
+
+// sqlErr — ошибка в запросе. Разбор и выполнение сообщают о ней через panic,
+// Exec превращает её в обычную ошибку.
+type sqlErr string
+
+func (e sqlErr) Error() string { return string(e) }
+
+func sqlErrorf(format string, args ...any) sqlErr { return sqlErr(fmt.Sprintf(format, args...)) }
+
+type sqlEngine struct {
+	db *DB
+	mu sync.RWMutex
+}
+
+func newSQLEngine(db *DB) *sqlEngine { return &sqlEngine{db: db} }
+
+// Exec выполняет запросы, разделённые «;», и возвращает ответ последнего.
+func (e *sqlEngine) Exec(src string, args []any, readOnly bool) (res *sqlResult, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			bad, ok := x.(sqlErr)
+			if !ok {
+				panic(x)
+			}
+			res, err = nil, bad
+		}
+	}()
+	if len(src) > 4<<20 {
+		return nil, sqlErr("запрос слишком длинный")
+	}
+	p := &sqlParser{e: e, src: src, toks: sqlLex(src)}
+	for _, v := range args {
+		p.args = append(p.args, sqlArg(v))
+	}
+	var list []sqlStmt
+	for {
+		for p.accept(";") {
+		}
+		if p.peek().kind == 0 {
+			break
+		}
+		list = append(list, p.statement())
+		if p.peek().kind != 0 && !p.is(";") {
+			panic(p.errorf("лишнее в конце запроса"))
+		}
+	}
+	if len(list) == 0 {
+		return nil, sqlErr("запрос пустой")
+	}
+	if p.used != len(p.args) {
+		return nil, sqlErrorf("знаков «?» %d, а значений %d", p.used, len(p.args))
+	}
+	for _, s := range list {
+		if s.write && readOnly {
+			return nil, sqlErr("этим ключом можно только читать")
+		}
+	}
+	for _, s := range list {
+		res = e.run(s)
+	}
+	return res, nil
+}
+
+type sqlStmt struct {
+	write bool
+	run   func() *sqlResult
+}
+
+func (e *sqlEngine) run(s sqlStmt) *sqlResult {
+	if s.write {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	} else {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+	}
+	return s.run()
+}
+
+func (e *sqlEngine) table(name string) *sqlTable {
+	var t sqlTable
+	if e.db.Get(sqlSchemaColl, strings.ToLower(name), &t) != nil {
+		return nil
+	}
+	return &t
+}
+
+func (e *sqlEngine) mustTable(name string) *sqlTable {
+	t := e.table(name)
+	if t == nil {
+		panic(sqlErrorf("таблицы «%s» нет", name))
+	}
+	return t
+}
+
+// Tables — все таблицы по алфавиту.
+func (e *sqlEngine) Tables() []sqlTable {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var out []sqlTable
+	for _, res := range e.db.Find(sqlSchemaColl, dbQuery{}) {
+		var t sqlTable
+		if json.Unmarshal(res.Doc, &t) == nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (e *sqlEngine) Count(name string) int { return e.db.Count("t:" + strings.ToLower(name)) }
+
+// SetPublic разрешает или запрещает показывать таблицу на сайте.
+func (e *sqlEngine) SetPublic(name string, on bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	t := e.table(name)
+	if t == nil {
+		return sqlErrorf("таблицы «%s» нет", name)
+	}
+	t.Public = on
+	_, err := e.db.Put(sqlSchemaColl, t.key(), t)
+	return err
+}
+
+// publicTable — содержимое открытой таблицы для страницы сайта, без id.
+func (e *sqlEngine) publicTable(name string) (*sqlResult, error) {
+	e.mu.RLock()
+	t := e.table(name)
+	e.mu.RUnlock()
+	if t == nil || !t.Public {
+		return nil, sqlErrorf("Таблицы «%s» нет, или она закрыта для сайта.", name)
+	}
+	res, err := e.Exec("SELECT * FROM "+sqlQuote(name)+" LIMIT 500", nil, true)
+	if err != nil {
+		return nil, err
+	}
+	res.Cols = res.Cols[1:]
+	for i := range res.Rows {
+		res.Rows[i] = res.Rows[i][1:]
+	}
+	return res, nil
+}
+
+func sqlQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
+
+// load читает все строки таблицы: сначала id, потом столбцы по порядку.
+func (e *sqlEngine) load(t *sqlTable) [][]any {
+	found := e.db.Find(t.coll(), dbQuery{})
+	out := make([][]any, 0, len(found))
+	for _, res := range found {
+		id, err := strconv.ParseInt(res.ID, 10, 64)
+		if err != nil {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(res.Doc))
+		dec.UseNumber()
+		var m map[string]any
+		if dec.Decode(&m) != nil {
+			continue
+		}
+		row := make([]any, len(t.Columns)+1)
+		row[0] = id
+		for i, c := range t.Columns {
+			v := sqlArg(m[c.Name])
+			if n, ok := v.(int64); ok && c.Type == "REAL" {
+				v = float64(n)
+			}
+			row[i+1] = v
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// unique проверяет столбцы UNIQUE по всем строкам сразу.
+func (t *sqlTable) unique(rows [][]any) {
+	for i, c := range t.Columns {
+		if !c.Unique {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, row := range rows {
+			if row[i+1] == nil {
+				continue
+			}
+			k := sqlKey(row[i+1 : i+2])
+			if seen[k] {
+				panic(sqlErrorf("значение «%s» в столбце «%s» уже есть", cutText(sqlText(row[i+1]), 60), c.Name))
+			}
+			seen[k] = true
+		}
+	}
+}
+
+func (e *sqlEngine) commit(fn func(tx *dbTx)) {
+	err := e.db.Tx(func(tx *dbTx) error {
+		fn(tx)
+		return nil
+	})
+	if err != nil {
+		panic(sqlErrorf("не записалось: %v", err))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Значения: nil, bool, int64, float64, string
+// ---------------------------------------------------------------------------
+
+// sqlArg приводит значение из JSON или из программы к типам базы.
+func sqlArg(v any) any {
+	switch x := v.(type) {
+	case nil, bool, int64, float64, string:
+		return x
+	case int:
+		return int64(x)
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n
+		}
+		f, _ := x.Float64()
+		return f
+	case time.Time:
+		return x.Format("2006-01-02 15:04:05")
+	}
+	return fmt.Sprint(v)
+}
+
+// sqlText — значение для показа человеку.
+func sqlText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case bool:
+		if x {
+			return "да"
+		}
+		return "нет"
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case string:
+		return x
+	}
+	return fmt.Sprint(v)
+}
+
+// sqlNum — значение как число: int64 или float64.
+func sqlNum(v any) (any, bool) {
+	switch x := v.(type) {
+	case int64, float64:
+		return x, true
+	case bool:
+		if x {
+			return int64(1), true
+		}
+		return int64(0), true
+	case string:
+		s := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(x), "\u00a0", ""), " ", "")
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return nil, false
+}
+
+func sqlFloat(v any) float64 {
+	if n, ok := v.(int64); ok {
+		return float64(n)
+	}
+	f, _ := v.(float64)
+	return f
+}
+
+func sqlTrue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		n, ok := sqlNum(x)
+		return ok && sqlFloat(n) != 0
+	}
+	return sqlFloat(v) != 0
+}
+
+// sqlCompare сравнивает значения. false: одно из них пустое.
+func sqlCompare(a, b any) (int, bool) {
+	if a == nil || b == nil {
+		return 0, false
+	}
+	sa, ta := a.(string)
+	sb, tb := b.(string)
+	if ta && tb {
+		return strings.Compare(sa, sb), true
+	}
+	na, oka := sqlNum(a)
+	nb, okb := sqlNum(b)
+	if !oka || !okb {
+		return strings.Compare(sqlText(a), sqlText(b)), true
+	}
+	ia, inta := na.(int64)
+	ib, intb := nb.(int64)
+	switch {
+	case inta && intb && ia < ib, !(inta && intb) && sqlFloat(na) < sqlFloat(nb):
+		return -1, true
+	case inta && intb && ia > ib, !(inta && intb) && sqlFloat(na) > sqlFloat(nb):
+		return 1, true
+	}
+	return 0, true
+}
+
+// sqlKey — ключ для группировки, DISTINCT и соединения таблиц.
+func sqlKey(vals []any) string {
+	var b strings.Builder
+	for _, v := range vals {
+		switch x := v.(type) {
+		case nil:
+			b.WriteString("_;")
+		case string:
+			fmt.Fprintf(&b, "s%d:%s;", len(x), x)
+		case bool:
+			fmt.Fprintf(&b, "b%t;", x)
+		default:
+			b.WriteString("n" + strconv.FormatFloat(sqlFloat(v), 'g', -1, 64) + ";")
+		}
+	}
+	return b.String()
+}
+
+var sqlTimeLayouts = []string{"2006-01-02", "02.01.2006", "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04",
+	"2006-01-02T15:04:05", time.RFC3339, "02.01.2006 15:04", "02.01.2006 15:04:05"}
+
+func sqlTime(s string) (time.Time, bool) {
+	for _, l := range sqlTimeLayouts {
+		if t, err := time.Parse(l, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// coerce приводит значение к типу столбца.
+func (c sqlColumn) coerce(v any) any {
+	s, isText := v.(string)
+	if isText && c.Type != "TEXT" {
+		if s = strings.TrimSpace(s); s == "" {
+			return nil
+		}
+	}
+	if v == nil {
+		return nil
+	}
+	switch c.Type {
+	case "INTEGER":
+		if n, ok := sqlNum(v); ok {
+			if i, ok := n.(int64); ok {
+				return i
+			}
+			if f := sqlFloat(n); f == math.Trunc(f) && math.Abs(f) < 1e15 {
+				return int64(f)
+			}
+		}
+	case "REAL":
+		if n, ok := sqlNum(v); ok {
+			return sqlFloat(n)
+		}
+	case "BOOLEAN":
+		switch strings.ToLower(s) {
+		case "да", "true", "yes", "on", "1", "истина":
+			return true
+		case "нет", "false", "no", "off", "0", "ложь":
+			return false
+		}
+		if !isText {
+			return sqlTrue(v)
+		}
+	case "DATE", "DATETIME":
+		if t, ok := sqlTime(s); ok {
+			if c.Type == "DATE" {
+				return t.Format("2006-01-02")
+			}
+			return t.Format("2006-01-02 15:04:05")
+		}
+	default:
+		return sqlText(v)
+	}
+	panic(sqlErrorf("столбец «%s»: «%s» не подходит, тип столбца — %s", c.Name, cutText(sqlText(v), 40), strings.ToLower(sqlTypeTitle(c.Type))))
+}
+
+func (c sqlColumn) initial() any {
+	if c.DefaultNow {
+		return c.coerce(time.Now().Format("2006-01-02 15:04:05"))
+	}
+	return c.coerce(sqlArg(c.Default))
+}
+
+// ---------------------------------------------------------------------------
+// Разбор: слова
+// ---------------------------------------------------------------------------
+
+type sqlTok struct {
+	kind byte // 'i' слово, 'q' имя в кавычках, 'n' число, 's' строка, 'o' знак, 0 конец
+	text string
+	pos  int
+}
+
+func sqlLex(src string) []sqlTok {
+	var out []sqlTok
+	digit := func(i int) bool { return i < len(src) && src[i] >= '0' && src[i] <= '9' }
+	for i := 0; i < len(src); {
+		c, size := utf8.DecodeRuneInString(src[i:])
+		start := i
+		switch {
+		case unicode.IsSpace(c) || c == '\ufeff':
+			i += size
+		case strings.HasPrefix(src[i:], "--"):
+			n := strings.IndexByte(src[i:], '\n')
+			if n < 0 {
+				n = len(src) - i
+			}
+			i += n
+		case strings.HasPrefix(src[i:], "/*"):
+			n := strings.Index(src[i+2:], "*/")
+			if n < 0 {
+				panic(sqlErr("комментарий /* не закрыт"))
+			}
+			i += n + 4
+		case c == '\'' || c == '"' || c == '`':
+			var b strings.Builder
+			q, closed := byte(c), false
+			for i++; i < len(src); i++ {
+				if src[i] != q {
+					b.WriteByte(src[i])
+					continue
+				}
+				if i+1 < len(src) && src[i+1] == q {
+					b.WriteByte(q)
+					i++
+					continue
+				}
+				closed = true
+				i++
+				break
+			}
+			if !closed {
+				panic(sqlErrorf("не закрыта кавычка %c", c))
+			}
+			kind := byte('q')
+			if c == '\'' {
+				kind = 's'
+			}
+			out = append(out, sqlTok{kind, b.String(), start})
+		case digit(i) || c == '.' && digit(i+1):
+			for digit(i) || i < len(src) && src[i] == '.' {
+				i++
+			}
+			if i < len(src) && (src[i] == 'e' || src[i] == 'E') {
+				j := i + 1
+				if j < len(src) && (src[j] == '+' || src[j] == '-') {
+					j++
+				}
+				if digit(j) {
+					for digit(j) {
+						j++
+					}
+					i = j
+				}
+			}
+			out = append(out, sqlTok{'n', src[start:i], start})
+		case c == '_' || unicode.IsLetter(c):
+			for i < len(src) {
+				c, n := utf8.DecodeRuneInString(src[i:])
+				if c != '_' && !unicode.IsLetter(c) && !unicode.IsDigit(c) {
+					break
+				}
+				i += n
+			}
+			out = append(out, sqlTok{'i', src[start:i], start})
+		default:
+			op := string(c)
+			for _, two := range []string{"<>", "<=", ">=", "!=", "==", "||"} {
+				if strings.HasPrefix(src[i:], two) {
+					op = two
+				}
+			}
+			if len(op) == 1 && !strings.Contains("=<>+-*/%(),;.?", op) || c >= utf8.RuneSelf {
+				panic(sqlErrorf("непонятный знак «%c»", c))
+			}
+			out = append(out, sqlTok{'o', op, start})
+			i += len(op)
+		}
+	}
+	return append(out, sqlTok{pos: len(src)})
+}
+
+// ---------------------------------------------------------------------------
+// Разбор: выражения
+// ---------------------------------------------------------------------------
+
+type sqlExpr any
+
+type (
+	sqlLit struct{ v any }
+	sqlCol struct {
+		table, name string
+		idx         int // номер в строке плюс один; 0 — ещё не найден
+	}
+	sqlBin struct {
+		op   string
+		l, r sqlExpr
+	}
+	sqlNot    struct{ x sqlExpr }
+	sqlNeg    struct{ x sqlExpr }
+	sqlIsNull struct {
+		x   sqlExpr
+		not bool
+	}
+	sqlIn struct {
+		x    sqlExpr
+		list []sqlExpr
+		sub  *sqlSelect
+	}
+	sqlCall struct {
+		name           string
+		args           []sqlExpr
+		star, distinct bool
+	}
+	sqlCase struct {
+		x    sqlExpr // может отсутствовать
+		when [][2]sqlExpr
+		els  sqlExpr
+	}
+)
+
+var sqlAggregates = map[string]bool{"count": true, "sum": true, "avg": true, "min": true, "max": true, "group_concat": true}
+
+var sqlReserved = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields("SELECT DISTINCT FROM WHERE GROUP BY HAVING ORDER LIMIT OFFSET JOIN INNER LEFT OUTER CROSS ON AS " +
+		"UNION AND OR NOT SET VALUES ASC DESC BETWEEN LIKE IN IS CASE WHEN THEN ELSE END INTO") {
+		m[w] = true
+	}
+	return m
+}()
+
+type sqlParser struct {
+	e     *sqlEngine
+	src   string
+	toks  []sqlTok
+	i     int
+	args  []any
+	used  int
+	depth int
+}
+
+func (p *sqlParser) peek() sqlTok { return p.toks[p.i] }
+
+func (p *sqlParser) next() sqlTok {
+	t := p.toks[p.i]
+	if t.kind != 0 {
+		p.i++
+	}
+	return t
+}
+
+func (p *sqlParser) errorf(format string, args ...any) sqlErr {
+	msg := fmt.Sprintf(format, args...)
+	if t := p.peek(); t.kind == 0 {
+		msg += ": запрос оборвался"
+	} else {
+		msg += ": рядом с «" + cutText(p.src[t.pos:], 30) + "»"
+	}
+	return sqlErr(msg)
+}
+
+// is: дальше стоят именно эти слова или знаки.
+func (p *sqlParser) is(words ...string) bool {
+	for k, w := range words {
+		if p.i+k >= len(p.toks) {
+			return false
+		}
+		t := p.toks[p.i+k]
+		if !(t.kind == 'i' && strings.EqualFold(t.text, w) || t.kind == 'o' && t.text == w) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *sqlParser) accept(words ...string) bool {
+	if !p.is(words...) {
+		return false
+	}
+	p.i += len(words)
+	return true
+}
+
+func (p *sqlParser) expect(words ...string) {
+	if !p.accept(words...) {
+		panic(p.errorf("нужно %s", strings.Join(words, " ")))
+	}
+}
+
+// name читает имя таблицы или столбца.
+func (p *sqlParser) name(what string) string {
+	t := p.peek()
+	if t.kind != 'q' && (t.kind != 'i' || sqlReserved[strings.ToUpper(t.text)]) {
+		panic(p.errorf("нужно %s", what))
+	}
+	p.i++
+	name := strings.TrimSpace(t.text)
+	ok := name != "" && utf8.RuneCountInString(name) <= 63
+	for _, c := range name {
+		ok = ok && (c == '_' || c == ' ' || c == '-' || unicode.IsLetter(c) || unicode.IsDigit(c))
+	}
+	if !ok {
+		panic(sqlErrorf("имя «%s» не подходит: нужны буквы, цифры, пробел или _, не длиннее 63", cutText(name, 70)))
+	}
+	return name
+}
+
+func (p *sqlParser) expr() sqlExpr {
+	x := p.and()
+	for p.accept("OR") {
+		x = &sqlBin{"or", x, p.and()}
+	}
+	return x
+}
+
+func (p *sqlParser) and() sqlExpr {
+	x := p.not()
+	for p.accept("AND") {
+		x = &sqlBin{"and", x, p.not()}
+	}
+	return x
+}
+
+func (p *sqlParser) not() sqlExpr {
+	n := 0
+	for p.accept("NOT") {
+		n++
+	}
+	x := p.compare()
+	if n%2 == 1 {
+		return &sqlNot{x}
+	}
+	return x
+}
+
+func (p *sqlParser) compare() sqlExpr {
+	x := p.add()
+	for {
+		not := false
+		if p.is("NOT", "LIKE") || p.is("NOT", "IN") || p.is("NOT", "BETWEEN") {
+			p.i++
+			not = true
+		}
+		var y sqlExpr
+		switch {
+		case p.accept("IS"):
+			n := p.accept("NOT")
+			p.expect("NULL")
+			y = &sqlIsNull{x, n}
+		case p.accept("LIKE"):
+			y = &sqlBin{"like", x, p.add()}
+		case p.accept("IN"):
+			p.expect("(")
+			in := &sqlIn{x: x}
+			if p.accept("SELECT") {
+				in.sub = p.selectStmt()
+			} else {
+				in.list = p.list()
+			}
+			p.expect(")")
+			y = in
+		case p.accept("BETWEEN"):
+			lo := p.add()
+			p.expect("AND")
+			y = &sqlBin{"and", &sqlBin{">=", x, lo}, &sqlBin{"<=", x, p.add()}}
+		default:
+			t := p.peek()
+			if t.kind != 'o' {
+				return x
+			}
+			switch t.text {
+			case "=", "<>", "<", "<=", ">", ">=":
+				p.i++
+				y = &sqlBin{t.text, x, p.add()}
+			case "==":
+				p.i++
+				y = &sqlBin{"=", x, p.add()}
+			case "!=":
+				p.i++
+				y = &sqlBin{"<>", x, p.add()}
+			default:
+				return x
+			}
+		}
+		if x = y; not {
+			x = &sqlNot{y}
+		}
+	}
+}
+
+func (p *sqlParser) add() sqlExpr {
+	x := p.mul()
+	for {
+		switch {
+		case p.accept("+"):
+			x = &sqlBin{"+", x, p.mul()}
+		case p.accept("-"):
+			x = &sqlBin{"-", x, p.mul()}
+		case p.accept("||"):
+			x = &sqlBin{"||", x, p.mul()}
+		default:
+			return x
+		}
+	}
+}
+
+func (p *sqlParser) mul() sqlExpr {
+	x := p.primary()
+	for {
+		switch {
+		case p.accept("*"):
+			x = &sqlBin{"*", x, p.primary()}
+		case p.accept("/"):
+			x = &sqlBin{"/", x, p.primary()}
+		case p.accept("%"):
+			x = &sqlBin{"%", x, p.primary()}
+		default:
+			return x
+		}
+	}
+}
+
+func (p *sqlParser) list() []sqlExpr {
+	out := []sqlExpr{p.expr()}
+	for p.accept(",") {
+		out = append(out, p.expr())
+	}
+	return out
+}
+
+func (p *sqlParser) primary() sqlExpr {
+	if p.depth++; p.depth > 200 {
+		panic(sqlErr("слишком много вложенных скобок"))
+	}
+	defer func() { p.depth-- }()
+	t := p.peek()
+	switch t.kind {
+	case 'n':
+		p.i++
+		n, ok := sqlNum(t.text)
+		if !ok {
+			panic(sqlErrorf("число «%s» записано неправильно", cutText(t.text, 40)))
+		}
+		return sqlLit{n}
+	case 's':
+		p.i++
+		return sqlLit{t.text}
+	case 'q':
+		return p.columnRef()
+	case 'o':
+		switch t.text {
+		case "(":
+			p.i++
+			x := p.expr()
+			p.expect(")")
+			return x
+		case "-":
+			p.i++
+			return &sqlNeg{p.primary()}
+		case "+":
+			p.i++
+			return p.primary()
+		case "?":
+			p.i++
+			if p.used >= len(p.args) {
+				panic(sqlErr("для знака «?» не хватает значения"))
+			}
+			p.used++
+			return sqlLit{p.args[p.used-1]}
+		}
+	case 'i':
+		switch strings.ToUpper(t.text) {
+		case "NULL":
+			p.i++
+			return sqlLit{nil}
+		case "TRUE", "FALSE":
+			p.i++
+			return sqlLit{strings.EqualFold(t.text, "true")}
+		case "CURRENT_TIMESTAMP":
+			p.i++
+			return &sqlCall{name: "now"}
+		case "CURRENT_DATE":
+			p.i++
+			return &sqlCall{name: "days_ago", args: []sqlExpr{sqlLit{int64(0)}}}
+		case "CASE":
+			p.i++
+			return p.caseExpr()
+		}
+		if p.toks[p.i+1].kind == 'o' && p.toks[p.i+1].text == "(" && !sqlReserved[strings.ToUpper(t.text)] {
+			p.i += 2
+			c := &sqlCall{name: strings.ToLower(t.text)}
+			switch {
+			case p.accept(")"):
+				return c
+			case p.accept("*"):
+				c.star = true
+			default:
+				c.distinct = p.accept("DISTINCT")
+				c.args = p.list()
+			}
+			p.expect(")")
+			return c
+		}
+		return p.columnRef()
+	}
+	panic(p.errorf("не понимаю выражение"))
+}
+
+func (p *sqlParser) columnRef() sqlExpr {
+	c := &sqlCol{name: p.name("имя столбца")}
+	if p.accept(".") {
+		c.table, c.name = c.name, p.name("имя столбца")
+	}
+	return c
+}
+
+func (p *sqlParser) caseExpr() sqlExpr {
+	c := &sqlCase{}
+	if !p.is("WHEN") {
+		c.x = p.expr()
+	}
+	for p.accept("WHEN") {
+		w := p.expr()
+		p.expect("THEN")
+		c.when = append(c.when, [2]sqlExpr{w, p.expr()})
+	}
+	if p.accept("ELSE") {
+		c.els = p.expr()
+	}
+	p.expect("END")
+	return c
+}
+
+// sqlWalk обходит выражение.
+func sqlWalk(x sqlExpr, fn func(sqlExpr)) {
+	if x == nil {
+		return
+	}
+	fn(x)
+	switch x := x.(type) {
+	case *sqlBin:
+		sqlWalk(x.l, fn)
+		sqlWalk(x.r, fn)
+	case *sqlNot:
+		sqlWalk(x.x, fn)
+	case *sqlNeg:
+		sqlWalk(x.x, fn)
+	case *sqlIsNull:
+		sqlWalk(x.x, fn)
+	case *sqlIn:
+		sqlWalk(x.x, fn)
+		for _, y := range x.list {
+			sqlWalk(y, fn)
+		}
+	case *sqlCall:
+		for _, y := range x.args {
+			sqlWalk(y, fn)
+		}
+	case *sqlCase:
+		sqlWalk(x.x, fn)
+		for _, w := range x.when {
+			sqlWalk(w[0], fn)
+			sqlWalk(w[1], fn)
+		}
+		sqlWalk(x.els, fn)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Вычисление
+// ---------------------------------------------------------------------------
+
+type sqlBound struct{ table, name string }
+
+type sqlEnv struct {
+	e       *sqlEngine
+	cols    []sqlBound
+	row     []any
+	grouped bool
+	group   [][]any
+	alias   map[string]sqlExpr // новые имена из SELECT: видны в HAVING и ORDER BY
+}
+
+// aliased — выражение, которому SELECT дал это имя. Настоящий столбец важнее.
+func (v *sqlEnv) aliased(c *sqlCol) sqlExpr {
+	if v.alias == nil || c.idx > 0 || c.table != "" ||
+		slices.ContainsFunc(v.cols, func(b sqlBound) bool { return strings.EqualFold(b.name, c.name) }) {
+		return nil
+	}
+	return v.alias[strings.ToLower(c.name)]
+}
+
+// find — номер столбца в строке.
+func (v *sqlEnv) find(c *sqlCol) int {
+	if c.idx > 0 {
+		return c.idx - 1
+	}
+	at := -1
+	for i, b := range v.cols {
+		if strings.EqualFold(b.name, c.name) && (c.table == "" || strings.EqualFold(b.table, c.table)) {
+			if at >= 0 {
+				panic(sqlErrorf("столбец «%s» есть в нескольких таблицах, укажите: таблица.столбец", c.name))
+			}
+			at = i
+		}
+	}
+	if at < 0 {
+		name := c.name
+		if c.table != "" {
+			name = c.table + "." + name
+		}
+		panic(sqlErrorf("нет столбца «%s»", name))
+	}
+	c.idx = at + 1
+	return at
+}
+
+func (v *sqlEnv) eval(x sqlExpr) any {
+	switch x := x.(type) {
+	case sqlLit:
+		return x.v
+	case *sqlCol:
+		if y := v.aliased(x); y != nil {
+			names := v.alias
+			v.alias = nil // имя не может ссылаться само на себя
+			defer func() { v.alias = names }()
+			return v.eval(y)
+		}
+		i := v.find(x)
+		if v.row == nil {
+			return nil // группа без строк
+		}
+		return v.row[i]
+	case *sqlBin:
+		return v.binary(x)
+	case *sqlNot:
+		if y := v.eval(x.x); y != nil {
+			return !sqlTrue(y)
+		}
+		return nil
+	case *sqlNeg:
+		switch n := v.number(v.eval(x.x)).(type) {
+		case int64:
+			return -n
+		case float64:
+			return -n
+		}
+		return nil
+	case *sqlIsNull:
+		return (v.eval(x.x) == nil) != x.not
+	case *sqlIn:
+		if x.sub != nil {
+			_, rows := v.e.query(x.sub)
+			for _, row := range rows {
+				x.list = append(x.list, sqlLit{row[0]})
+			}
+			x.sub = nil
+		}
+		y := v.eval(x.x)
+		if y == nil {
+			return nil
+		}
+		for _, z := range x.list {
+			if c, ok := sqlCompare(y, v.eval(z)); ok && c == 0 {
+				return true
+			}
+		}
+		return false
+	case *sqlCase:
+		for _, w := range x.when {
+			cond := v.eval(w[0])
+			if x.x != nil {
+				c, ok := sqlCompare(v.eval(x.x), cond)
+				cond = ok && c == 0
+			}
+			if sqlTrue(cond) {
+				return v.eval(w[1])
+			}
+		}
+		if x.els == nil {
+			return nil
+		}
+		return v.eval(x.els)
+	case *sqlCall:
+		if sqlAggregates[x.name] {
+			return v.aggregate(x)
+		}
+		return v.call(x)
+	}
+	panic(sqlErrorf("неизвестное выражение %T", x))
+}
+
+func (v *sqlEnv) number(x any) any {
+	if x == nil {
+		return nil
+	}
+	n, ok := sqlNum(x)
+	if !ok {
+		panic(sqlErrorf("«%s» — не число", cutText(sqlText(x), 40)))
+	}
+	return n
+}
+
+func (v *sqlEnv) binary(x *sqlBin) any {
+	l := v.eval(x.l)
+	switch x.op {
+	case "and":
+		if l != nil && !sqlTrue(l) {
+			return false
+		}
+		r := v.eval(x.r)
+		if r != nil && !sqlTrue(r) {
+			return false
+		}
+		if l == nil || r == nil {
+			return nil
+		}
+		return true
+	case "or":
+		if sqlTrue(l) {
+			return true
+		}
+		r := v.eval(x.r)
+		if sqlTrue(r) {
+			return true
+		}
+		if l == nil || r == nil {
+			return nil
+		}
+		return false
+	}
+	r := v.eval(x.r)
+	if l == nil || r == nil {
+		return nil
+	}
+	switch x.op {
+	case "||":
+		return sqlText(l) + sqlText(r)
+	case "like":
+		return sqlLikeMatch([]rune(strings.ToLower(sqlText(l))), []rune(strings.ToLower(sqlText(r))))
+	case "=", "<>", "<", "<=", ">", ">=":
+		c, _ := sqlCompare(l, r)
+		switch x.op {
+		case "=":
+			return c == 0
+		case "<>":
+			return c != 0
+		case "<":
+			return c < 0
+		case "<=":
+			return c <= 0
+		case ">":
+			return c > 0
+		}
+		return c >= 0
+	}
+	l, r = v.number(l), v.number(r)
+	li, lok := l.(int64)
+	ri, rok := r.(int64)
+	if lok && rok {
+		switch x.op {
+		case "+":
+			return li + ri
+		case "-":
+			return li - ri
+		case "*":
+			return li * ri
+		case "%":
+			if ri == 0 {
+				return nil
+			}
+			return li % ri
+		case "/":
+			if ri != 0 && li%ri == 0 {
+				return li / ri
+			}
+		}
+	}
+	lf, rf := sqlFloat(l), sqlFloat(r)
+	switch x.op {
+	case "+":
+		return lf + rf
+	case "-":
+		return lf - rf
+	case "*":
+		return lf * rf
+	}
+	if rf == 0 {
+		return nil
+	}
+	if x.op == "%" {
+		return math.Mod(lf, rf)
+	}
+	return lf / rf
+}
+
+// sqlLikeMatch: % — любые буквы, _ — одна.
+func sqlLikeMatch(s, pat []rune) bool {
+	i, j, star, mark := 0, 0, -1, 0
+	for i < len(s) {
+		switch {
+		case j < len(pat) && pat[j] == '%':
+			star, mark = j, i
+			j++
+		case j < len(pat) && (pat[j] == '_' || pat[j] == s[i]):
+			i++
+			j++
+		case star >= 0:
+			mark++
+			i, j = mark, star+1
+		default:
+			return false
+		}
+	}
+	for j < len(pat) && pat[j] == '%' {
+		j++
+	}
+	return j == len(pat)
+}
+
+func (v *sqlEnv) aggregate(c *sqlCall) any {
+	if !v.grouped {
+		panic(sqlErrorf("%s здесь не работает: она считает по нескольким строкам", strings.ToUpper(c.name)))
+	}
+	if !c.star && len(c.args) != 1 {
+		panic(sqlErrorf("у %s должно быть одно значение", strings.ToUpper(c.name)))
+	}
+	row, group := v.row, v.group
+	v.grouped, v.group = false, nil // внутри ещё одна такая функция не нужна
+	defer func() { v.row, v.group, v.grouped = row, group, true }()
+	var vals []any
+	seen := map[string]bool{}
+	for _, r := range group {
+		if c.star {
+			vals = append(vals, true)
+			continue
+		}
+		v.row = r
+		x := v.eval(c.args[0])
+		if x == nil {
+			continue
+		}
+		if c.distinct {
+			k := sqlKey([]any{x})
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+		}
+		vals = append(vals, x)
+	}
+	if c.name == "count" {
+		return int64(len(vals))
+	}
+	if len(vals) == 0 || c.star {
+		return nil
+	}
+	switch c.name {
+	case "min", "max":
+		best := vals[0]
+		for _, x := range vals[1:] {
+			if d, _ := sqlCompare(x, best); d < 0 == (c.name == "min") && d != 0 {
+				best = x
+			}
+		}
+		return best
+	case "group_concat":
+		parts := make([]string, len(vals))
+		for i, x := range vals {
+			parts[i] = sqlText(x)
+		}
+		return strings.Join(parts, ", ")
+	}
+	var sumInt int64
+	var sum float64
+	ints := true
+	for _, x := range vals {
+		n := v.number(x)
+		if i, ok := n.(int64); ok {
+			sumInt += i
+		} else {
+			ints = false
+		}
+		sum += sqlFloat(n)
+	}
+	if c.name == "avg" {
+		return sum / float64(len(vals))
+	}
+	if ints {
+		return sumInt
+	}
+	return sum
+}
+
+func (v *sqlEnv) call(c *sqlCall) any {
+	args := make([]any, len(c.args))
+	for i, x := range c.args {
+		args[i] = v.eval(x)
+	}
+	need := func(lo, hi int) {
+		if c.star || len(args) < lo || len(args) > hi {
+			panic(sqlErrorf("у функции %s неправильное число значений", strings.ToUpper(c.name)))
+		}
+	}
+	text := func(i int) string { return sqlText(args[i]) }
+	switch c.name {
+	case "now":
+		return time.Now().Format("2006-01-02 15:04:05")
+	case "days_ago": // DAYS_AGO(7) — дата неделю назад
+		need(1, 1)
+		n, _ := v.number(args[0]).(int64)
+		return time.Now().AddDate(0, 0, -int(min(max(n, -1_000_000), 1_000_000))).Format("2006-01-02")
+	case "coalesce", "ifnull":
+		for _, x := range args {
+			if x != nil {
+				return x
+			}
+		}
+		return nil
+	case "concat":
+		var b strings.Builder
+		for i := range args {
+			b.WriteString(text(i))
+		}
+		return b.String()
+	}
+	need(1, 3)
+	if args[0] == nil {
+		return nil
+	}
+	switch c.name {
+	case "upper":
+		return strings.ToUpper(text(0))
+	case "lower":
+		return strings.ToLower(text(0))
+	case "length":
+		return int64(utf8.RuneCountInString(text(0)))
+	case "trim":
+		return strings.TrimSpace(text(0))
+	case "replace":
+		need(3, 3)
+		if text(1) == "" {
+			return text(0)
+		}
+		return strings.ReplaceAll(text(0), text(1), text(2))
+	case "substr", "substring":
+		need(2, 3)
+		r := []rune(text(0))
+		from, _ := v.number(args[1]).(int64)
+		from = min(max(from-1, 0), int64(len(r)))
+		to := int64(len(r))
+		if len(args) == 3 {
+			n, _ := v.number(args[2]).(int64)
+			to = min(from+min(max(n, 0), to), to)
+		}
+		return string(r[from:to])
+	case "abs":
+		switch n := v.number(args[0]).(type) {
+		case int64:
+			return max(n, -n)
+		case float64:
+			return math.Abs(n)
+		}
+	case "round":
+		digits := int64(0)
+		if len(args) > 1 {
+			digits, _ = v.number(args[1]).(int64)
+		}
+		pow := math.Pow(10, float64(min(max(digits, 0), 12)))
+		f := math.Round(sqlFloat(v.number(args[0]))*pow) / pow
+		if digits <= 0 && math.Abs(f) < 1e15 {
+			return int64(f)
+		}
+		return f
+	case "nullif":
+		need(2, 2)
+		if d, ok := sqlCompare(args[0], args[1]); ok && d == 0 {
+			return nil
+		}
+		return args[0]
+	case "date", "year", "month", "day":
+		t, ok := sqlTime(text(0))
+		if !ok {
+			return nil
+		}
+		switch c.name {
+		case "year":
+			return int64(t.Year())
+		case "month":
+			return int64(t.Month())
+		case "day":
+			return int64(t.Day())
+		}
+		return t.Format("2006-01-02")
+	}
+	panic(sqlErrorf("функции %s нет", strings.ToUpper(c.name)))
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+// ---------------------------------------------------------------------------
+
+type (
+	sqlItem struct {
+		x           sqlExpr
+		name, table string
+		star        bool
+	}
+	sqlSource struct {
+		table, alias string
+		left         bool
+		on           sqlExpr
+	}
+	sqlOrder struct {
+		x    sqlExpr
+		desc bool
+	}
+	sqlSelect struct {
+		distinct      bool
+		items         []sqlItem
+		from          []sqlSource
+		where, having sqlExpr
+		group         []sqlExpr
+		order         []sqlOrder
+		limit, offset sqlExpr
+	}
+)
+
+// selectStmt разбирает запрос после слова SELECT.
+func (p *sqlParser) selectStmt() *sqlSelect {
+	if p.depth++; p.depth > 200 {
+		panic(sqlErr("слишком много вложенных запросов"))
+	}
+	defer func() { p.depth-- }()
+	s := &sqlSelect{distinct: p.accept("DISTINCT")}
+	for {
+		var it sqlItem
+		t := p.peek()
+		switch {
+		case p.accept("*"):
+			it.star = true
+		case (t.kind == 'i' || t.kind == 'q') && p.i+2 < len(p.toks) && p.toks[p.i+1].text == "." && p.toks[p.i+2].text == "*" && p.toks[p.i+2].kind == 'o':
+			it.star, it.table = true, t.text
+			p.i += 3
+		default:
+			it.x = p.expr()
+			it.name = cutText(p.src[t.pos:p.peek().pos], 60)
+			if c, ok := it.x.(*sqlCol); ok {
+				it.name = c.name
+			}
+			if p.accept("AS") {
+				it.name = p.name("название столбца")
+			} else if a := p.peek(); a.kind == 'q' || a.kind == 'i' && !sqlReserved[strings.ToUpper(a.text)] {
+				it.name = p.name("название столбца")
+			}
+		}
+		s.items = append(s.items, it)
+		if !p.accept(",") {
+			break
+		}
+	}
+	if p.accept("FROM") {
+		s.from = append(s.from, p.source())
+		for more := true; more; {
+			var src sqlSource
+			switch {
+			case p.accept(","), p.accept("CROSS", "JOIN"):
+				src = p.source()
+			case p.accept("JOIN"), p.accept("INNER", "JOIN"):
+				src = p.source()
+				p.expect("ON")
+				src.on = p.expr()
+			case p.accept("LEFT", "JOIN"), p.accept("LEFT", "OUTER", "JOIN"):
+				src = p.source()
+				src.left = true
+				p.expect("ON")
+				src.on = p.expr()
+			default:
+				more = false
+				continue
+			}
+			s.from = append(s.from, src)
+		}
+	}
+	if p.accept("WHERE") {
+		s.where = p.expr()
+	}
+	if p.accept("GROUP", "BY") {
+		s.group = p.list()
+	}
+	if p.accept("HAVING") {
+		s.having = p.expr()
+	}
+	if p.accept("ORDER", "BY") {
+		for {
+			o := sqlOrder{x: p.expr()}
+			if p.accept("DESC") {
+				o.desc = true
+			} else {
+				p.accept("ASC")
+			}
+			s.order = append(s.order, o)
+			if !p.accept(",") {
+				break
+			}
+		}
+	}
+	if p.accept("LIMIT") {
+		s.limit = p.expr()
+		if p.accept(",") { // LIMIT сколько пропустить, сколько взять
+			s.offset, s.limit = s.limit, p.expr()
+		}
+	}
+	if p.accept("OFFSET") {
+		s.offset = p.expr()
+	}
+	return s
+}
+
+func (p *sqlParser) source() sqlSource {
+	s := sqlSource{table: p.name("имя таблицы")}
+	s.alias = s.table
+	if p.accept("AS") {
+		s.alias = p.name("короткое имя таблицы")
+	} else if t := p.peek(); t.kind == 'q' || t.kind == 'i' && !sqlReserved[strings.ToUpper(t.text)] {
+		s.alias = p.name("короткое имя таблицы")
+	}
+	return s
+}
+
+const sqlMaxWork = 20_000_000 // сколько пар строк можно перебрать при соединении
+
+// join собирает строки всех таблиц запроса.
+func (v *sqlEnv) join(from []sqlSource) [][]any {
+	var rows [][]any
+	work := 0
+	for n, src := range from {
+		t := v.e.mustTable(src.table)
+		right := v.e.load(t)
+		width := len(v.cols)
+		v.cols = append(v.cols, sqlBound{src.alias, "id"})
+		for _, c := range t.Columns {
+			v.cols = append(v.cols, sqlBound{src.alias, c.Name})
+		}
+		if n == 0 {
+			rows = right
+			continue
+		}
+		// Условие «столбец = столбец» проверяется по словарю, а не перебором.
+		index, li, ri := map[string][]int(nil), 0, 0
+		if b, ok := src.on.(*sqlBin); ok && b.op == "=" {
+			lc, ok1 := b.l.(*sqlCol)
+			rc, ok2 := b.r.(*sqlCol)
+			if ok1 && ok2 {
+				li, ri = v.find(lc), v.find(rc)
+				if li > ri {
+					li, ri = ri, li
+				}
+				if li < width && ri >= width {
+					index = map[string][]int{}
+					for i, r := range right {
+						if x := r[ri-width]; x != nil {
+							k := sqlKey([]any{sqlJoinValue(x)})
+							index[k] = append(index[k], i)
+						}
+					}
+				}
+			}
+		}
+		var out [][]any
+		buf := make([]any, len(v.cols))
+		for _, l := range rows {
+			copy(buf, l)
+			matched := false
+			emit := func(r []any) {
+				copy(buf[width:], r)
+				if index == nil && src.on != nil {
+					v.row = buf
+					if !sqlTrue(v.eval(src.on)) {
+						return
+					}
+				}
+				matched = true
+				out = append(out, slices.Clone(buf))
+			}
+			if index != nil {
+				if l[li] != nil {
+					for _, i := range index[sqlKey([]any{sqlJoinValue(l[li])})] {
+						emit(right[i])
+					}
+				}
+				work += 1
+			} else {
+				for _, r := range right {
+					emit(r)
+				}
+				work += len(right)
+			}
+			if !matched && src.left {
+				clear(buf[width:])
+				out = append(out, slices.Clone(buf))
+			}
+			if work > sqlMaxWork || len(out) > sqlMaxWork/10 {
+				panic(sqlErr("запрос слишком тяжёлый: соедините таблицы по столбцу или добавьте условие"))
+			}
+		}
+		rows = out
+	}
+	return rows
+}
+
+// sqlJoinValue: число, записанное текстом, соединяется с числом.
+func sqlJoinValue(v any) any {
+	if n, ok := sqlNum(v); ok {
+		return n
+	}
+	return v
+}
+
+// query выполняет SELECT. Блокировка уже взята.
+func (e *sqlEngine) query(s *sqlSelect) ([]string, [][]any) {
+	v := &sqlEnv{e: e}
+	rows := [][]any{{}}
+	if len(s.from) > 0 {
+		rows = v.join(s.from)
+	}
+	if s.where != nil {
+		keep := rows[:0:0]
+		for _, r := range rows {
+			v.row = r
+			if sqlTrue(v.eval(s.where)) {
+				keep = append(keep, r)
+			}
+		}
+		rows = keep
+	}
+
+	// Что показывать: «*» раскрывается в столбцы.
+	var cols []string
+	var out []sqlExpr
+	for _, it := range s.items {
+		if !it.star {
+			cols, out = append(cols, it.name), append(out, it.x)
+			continue
+		}
+		n := len(cols)
+		for i, b := range v.cols {
+			if it.table == "" || strings.EqualFold(b.table, it.table) {
+				cols, out = append(cols, b.name), append(out, &sqlCol{table: b.table, name: b.name, idx: i + 1})
+			}
+		}
+		if len(cols) == n {
+			panic(sqlErr("для * нужна таблица после FROM"))
+		}
+	}
+	// ORDER BY понимает номер столбца и его новое имя.
+	order := make([]sqlExpr, len(s.order))
+	for i, o := range s.order {
+		order[i] = o.x
+		if lit, ok := o.x.(sqlLit); ok {
+			n, isInt := lit.v.(int64)
+			if !isInt || n < 1 || int(n) > len(out) {
+				panic(sqlErr("ORDER BY: столбца с таким номером нет"))
+			}
+			order[i] = out[n-1]
+		} else if c, ok := o.x.(*sqlCol); ok && c.table == "" {
+			for _, it := range s.items {
+				if !it.star && strings.EqualFold(it.name, c.name) {
+					order[i] = it.x
+					break
+				}
+			}
+		}
+	}
+
+	agg := len(s.group) > 0 || s.having != nil
+	for _, x := range append(slices.Clone(out), order...) {
+		sqlWalk(x, func(y sqlExpr) {
+			if c, ok := y.(*sqlCall); ok && sqlAggregates[c.name] {
+				agg = true
+			}
+		})
+	}
+	type result struct{ vals, keys []any }
+	var res []result
+	seen := map[string]bool{}
+	names := map[string]sqlExpr{}
+	for _, it := range s.items {
+		if k := strings.ToLower(it.name); !it.star && names[k] == nil {
+			names[k] = it.x
+		}
+	}
+	emit := func() {
+		v.alias = names
+		pass := s.having == nil || sqlTrue(v.eval(s.having))
+		v.alias = nil
+		if !pass {
+			return
+		}
+		r := result{vals: make([]any, len(out)), keys: make([]any, len(order))}
+		for i, x := range out {
+			r.vals[i] = v.eval(x)
+		}
+		if s.distinct {
+			k := sqlKey(r.vals)
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+		}
+		v.alias = names
+		for i, x := range order {
+			r.keys[i] = v.eval(x)
+		}
+		v.alias = nil
+		res = append(res, r)
+	}
+	if !agg {
+		for _, r := range rows {
+			v.row = r
+			emit()
+		}
+	} else {
+		groups := map[string][][]any{}
+		var keys []string
+		for _, r := range rows {
+			v.row = r
+			k := make([]any, len(s.group))
+			for i, x := range s.group {
+				k[i] = v.eval(x)
+			}
+			id := sqlKey(k)
+			if _, ok := groups[id]; !ok {
+				keys = append(keys, id)
+			}
+			groups[id] = append(groups[id], r)
+		}
+		if len(s.group) == 0 && len(keys) == 0 {
+			keys = []string{""} // COUNT(*) пустой таблицы — это 0, а не пустой ответ
+		}
+		for _, id := range keys {
+			v.group, v.grouped, v.row = groups[id], true, nil
+			if len(v.group) > 0 {
+				v.row = v.group[0]
+			}
+			emit()
+		}
+		v.group, v.grouped = nil, false
+	}
+
+	if len(order) > 0 {
+		slices.SortStableFunc(res, func(x, y result) int {
+			for i := range order {
+				c, ok := sqlCompare(x.keys[i], y.keys[i])
+				if !ok { // пустые значения идут первыми
+					switch {
+					case x.keys[i] == nil && y.keys[i] == nil:
+						c = 0
+					case x.keys[i] == nil:
+						c = -1
+					default:
+						c = 1
+					}
+				}
+				if s.order[i].desc {
+					c = -c
+				}
+				if c != 0 {
+					return c
+				}
+			}
+			return 0
+		})
+	}
+	v.row = nil
+	bound := func(x sqlExpr, def int) int {
+		if x == nil {
+			return def
+		}
+		n, ok := v.number(v.eval(x)).(int64)
+		if !ok || n < 0 {
+			panic(sqlErr("LIMIT и OFFSET — целые числа не меньше нуля"))
+		}
+		return int(min(n, int64(len(res))))
+	}
+	from := bound(s.offset, 0)
+	to := min(from+bound(s.limit, len(res)), len(res))
+	final := make([][]any, 0, to-from)
+	for _, r := range res[from:to] {
+		final = append(final, r.vals)
+	}
+	return cols, final
+}
+
+// ---------------------------------------------------------------------------
+// Остальные запросы
+// ---------------------------------------------------------------------------
+
+func (p *sqlParser) statement() sqlStmt {
+	e := p.e
+	switch {
+	case p.accept("SELECT"):
+		s := p.selectStmt()
+		return sqlStmt{run: func() *sqlResult {
+			cols, rows := e.query(s)
+			return &sqlResult{Cols: cols, Rows: rows}
+		}}
+	case p.accept("SHOW", "TABLES"):
+		return sqlStmt{run: func() *sqlResult {
+			r := &sqlResult{Cols: []string{"таблица", "строк"}}
+			for _, res := range e.db.Find(sqlSchemaColl, dbQuery{}) {
+				var t sqlTable
+				if json.Unmarshal(res.Doc, &t) == nil {
+					r.Rows = append(r.Rows, []any{t.Name, int64(e.db.Count(t.coll()))})
+				}
+			}
+			return r
+		}}
+	case p.accept("DESCRIBE"), p.accept("DESC"):
+		name := p.name("имя таблицы")
+		return sqlStmt{run: func() *sqlResult {
+			r := &sqlResult{Cols: []string{"столбец", "тип", "обязательный", "без повторов"}}
+			r.Rows = append(r.Rows, []any{"id", "INTEGER", true, true})
+			for _, c := range e.mustTable(name).Columns {
+				r.Rows = append(r.Rows, []any{c.Name, c.Type, c.NotNull, c.Unique})
+			}
+			return r
+		}}
+	case p.accept("CREATE", "TABLE"):
+		return p.createTable()
+	case p.accept("DROP", "TABLE"):
+		maybe := p.accept("IF", "EXISTS")
+		name := p.name("имя таблицы")
+		return sqlStmt{write: true, run: func() *sqlResult {
+			t := e.table(name)
+			if t == nil {
+				if maybe {
+					return &sqlResult{Note: "Таблицы и не было."}
+				}
+				panic(sqlErrorf("таблицы «%s» нет", name))
+			}
+			rows := e.load(t) // до записи: внутри неё база занята
+			e.commit(func(tx *dbTx) {
+				for _, row := range rows {
+					tx.Delete(t.coll(), sqlRowKey(row[0].(int64)))
+				}
+				tx.Delete(sqlSchemaColl, t.key())
+			})
+			return &sqlResult{Note: "Таблица удалена."}
+		}}
+	case p.accept("ALTER", "TABLE"):
+		return p.alterTable()
+	case p.accept("INSERT", "INTO"):
+		return p.insert()
+	case p.accept("UPDATE"):
+		return p.update()
+	case p.accept("DELETE", "FROM"):
+		name := p.name("имя таблицы")
+		var where sqlExpr
+		if p.accept("WHERE") {
+			where = p.expr()
+		}
+		return sqlStmt{write: true, run: func() *sqlResult {
+			t := e.mustTable(name)
+			v := tableEnv(e, t)
+			var ids []int64
+			for _, row := range e.load(t) {
+				v.row = row
+				if where == nil || sqlTrue(v.eval(where)) {
+					ids = append(ids, row[0].(int64))
+				}
+			}
+			e.commit(func(tx *dbTx) {
+				for _, id := range ids {
+					tx.Delete(t.coll(), sqlRowKey(id))
+				}
+			})
+			return &sqlResult{Affected: len(ids), Note: fmt.Sprintf("Удалено строк: %d.", len(ids))}
+		}}
+	}
+	panic(p.errorf("запрос должен начинаться с SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, DROP TABLE или SHOW TABLES"))
+}
+
+func tableEnv(e *sqlEngine, t *sqlTable) *sqlEnv {
+	v := &sqlEnv{e: e, cols: []sqlBound{{t.Name, "id"}}}
+	for _, c := range t.Columns {
+		v.cols = append(v.cols, sqlBound{t.Name, c.Name})
+	}
+	return v
+}
+
+// columnDef: имя, тип, NOT NULL, UNIQUE, DEFAULT.
+func (p *sqlParser) columnDef() (c sqlColumn, primary bool) {
+	c.Name = p.name("имя столбца")
+	t := ""
+	if x := p.peek(); x.kind == 'i' && !p.is("NOT") && !p.is("UNIQUE") && !p.is("DEFAULT") && !p.is("PRIMARY") {
+		t = strings.ToUpper(p.next().text)
+		p.accept("PRECISION") // DOUBLE PRECISION
+	}
+	switch {
+	case strings.Contains(t, "INT") || strings.Contains(t, "SERIAL"):
+		c.Type = "INTEGER"
+	case t == "REAL" || t == "FLOAT" || t == "DOUBLE" || t == "DECIMAL" || t == "NUMERIC" || t == "MONEY" || t == "NUMBER":
+		c.Type = "REAL"
+	case strings.HasPrefix(t, "BOOL"):
+		c.Type = "BOOLEAN"
+	case t == "DATE":
+		c.Type = "DATE"
+	case t == "DATETIME" || t == "TIMESTAMP":
+		c.Type = "DATETIME"
+	case t == "" || strings.Contains(t, "TEXT") || strings.Contains(t, "CHAR") || t == "STRING" || t == "CLOB" || t == "JSON" || t == "UUID" || t == "TIME":
+		c.Type = "TEXT"
+	default:
+		panic(sqlErrorf("тип %s не поддерживается", t))
+	}
+	if p.accept("(") { // VARCHAR(100), DECIMAL(10, 2)
+		p.list()
+		p.expect(")")
+	}
+	for {
+		switch {
+		case p.accept("NOT", "NULL"):
+			c.NotNull = true
+		case p.accept("NULL"):
+		case p.accept("UNIQUE"):
+			c.Unique = true
+		case p.accept("PRIMARY", "KEY"):
+			primary = true
+		case p.accept("AUTOINCREMENT"), p.accept("AUTO_INCREMENT"):
+		case p.accept("DEFAULT"):
+			x := p.primary()
+			if f, ok := x.(*sqlCall); ok && f.name == "now" {
+				c.DefaultNow = true
+				break
+			}
+			env := &sqlEnv{e: p.e}
+			c.Default = c.coerce(env.eval(x))
+		default:
+			return c, primary
+		}
+	}
+}
+
+func (p *sqlParser) createTable() sqlStmt {
+	maybe := p.accept("IF", "NOT", "EXISTS")
+	t := &sqlTable{Name: p.name("имя таблицы"), Next: 1}
+	p.expect("(")
+	for {
+		unique := p.accept("UNIQUE", "(")
+		if unique || p.accept("PRIMARY", "KEY", "(") {
+			name := p.name("имя столбца")
+			p.expect(")")
+			if i := t.mustColumn(name); i > 0 {
+				t.Columns[i-1].Unique = true
+				t.Columns[i-1].NotNull = t.Columns[i-1].NotNull || !unique
+			}
+		} else {
+			c, primary := p.columnDef()
+			switch {
+			case strings.EqualFold(c.Name, "id"): // он есть всегда
+			case t.column(c.Name) >= 0:
+				panic(sqlErrorf("столбец «%s» указан дважды", c.Name))
+			default:
+				c.Unique, c.NotNull = c.Unique || primary, c.NotNull || primary
+				t.Columns = append(t.Columns, c)
+			}
+		}
+		if !p.accept(",") {
+			break
+		}
+	}
+	p.expect(")")
+	if len(t.Columns) > 200 {
+		panic(sqlErr("слишком много столбцов: можно до 200"))
+	}
+	return sqlStmt{write: true, run: func() *sqlResult {
+		if p.e.table(t.Name) != nil {
+			if maybe {
+				return &sqlResult{Note: "Такая таблица уже есть."}
+			}
+			panic(sqlErrorf("таблица «%s» уже есть", t.Name))
+		}
+		p.e.commit(func(tx *dbTx) { tx.Put(sqlSchemaColl, t.key(), t) })
+		return &sqlResult{Note: "Таблица создана."}
+	}}
+}
+
+func (p *sqlParser) alterTable() sqlStmt {
+	e, name := p.e, p.name("имя таблицы")
+	// change получает таблицу и строки в старом виде, возвращает в новом.
+	change := func(note string, fn func(t *sqlTable, rows [][]any) (*sqlTable, [][]any)) sqlStmt {
+		return sqlStmt{write: true, run: func() *sqlResult {
+			old := e.mustTable(name)
+			cp := *old
+			cp.Columns = slices.Clone(old.Columns)
+			t, rows := fn(&cp, e.load(old))
+			e.commit(func(tx *dbTx) {
+				if t.key() != old.key() {
+					for _, row := range rows {
+						tx.Delete(old.coll(), sqlRowKey(row[0].(int64)))
+					}
+					tx.Delete(sqlSchemaColl, old.key())
+				}
+				for _, row := range rows {
+					tx.Put(t.coll(), sqlRowKey(row[0].(int64)), t.doc(row))
+				}
+				tx.Put(sqlSchemaColl, t.key(), t)
+			})
+			return &sqlResult{Note: note}
+		}}
+	}
+	switch {
+	case p.accept("DROP"):
+		p.accept("COLUMN")
+		col := p.name("имя столбца")
+		return change("Столбец удалён.", func(t *sqlTable, rows [][]any) (*sqlTable, [][]any) {
+			i := t.mustColumn(col)
+			if i == 0 {
+				panic(sqlErr("столбец id удалить нельзя"))
+			}
+			t.Columns = slices.Delete(t.Columns, i-1, i)
+			for k := range rows {
+				rows[k] = slices.Delete(rows[k], i, i+1)
+			}
+			return t, rows
+		})
+	case p.accept("RENAME", "TO"):
+		to := p.name("новое имя таблицы")
+		return change("Таблица переименована.", func(t *sqlTable, rows [][]any) (*sqlTable, [][]any) {
+			if !strings.EqualFold(to, t.Name) && e.table(to) != nil {
+				panic(sqlErrorf("таблица «%s» уже есть", to))
+			}
+			t.Name = to
+			return t, rows
+		})
+	case p.accept("RENAME"):
+		p.accept("COLUMN")
+		from := p.name("имя столбца")
+		p.expect("TO")
+		to := p.name("новое имя столбца")
+		return change("Столбец переименован.", func(t *sqlTable, rows [][]any) (*sqlTable, [][]any) {
+			i := t.mustColumn(from)
+			if i == 0 || (!strings.EqualFold(from, to) && t.column(to) >= 0) {
+				panic(sqlErrorf("столбец нельзя назвать «%s»", to))
+			}
+			t.Columns[i-1].Name = to
+			return t, rows
+		})
+	}
+	p.expect("ADD")
+	p.accept("COLUMN")
+	c, primary := p.columnDef()
+	if primary {
+		panic(sqlErr("ключ таблицы — столбец id, другой добавить нельзя"))
+	}
+	return change("Столбец добавлен.", func(t *sqlTable, rows [][]any) (*sqlTable, [][]any) {
+		if t.column(c.Name) >= 0 {
+			panic(sqlErrorf("столбец «%s» уже есть", c.Name))
+		}
+		t.Columns = append(t.Columns, c)
+		for k := range rows {
+			rows[k] = append(rows[k], c.initial())
+			t.check(rows[k])
+		}
+		t.unique(rows)
+		return t, rows
+	})
+}
+
+func (p *sqlParser) insert() sqlStmt {
+	e, name := p.e, p.name("имя таблицы")
+	var names []string
+	if p.accept("(") {
+		for {
+			names = append(names, p.name("имя столбца"))
+			if !p.accept(",") {
+				break
+			}
+		}
+		p.expect(")")
+	}
+	var values [][]sqlExpr
+	var sub *sqlSelect
+	if p.accept("SELECT") {
+		sub = p.selectStmt()
+	} else {
+		p.expect("VALUES")
+		for {
+			p.expect("(")
+			values = append(values, p.list())
+			p.expect(")")
+			if !p.accept(",") {
+				break
+			}
+		}
+	}
+	return sqlStmt{write: true, run: func() *sqlResult {
+		t := e.mustTable(name)
+		var at []int
+		for _, n := range names {
+			i := t.mustColumn(n)
+			if slices.Contains(at, i) {
+				panic(sqlErrorf("столбец «%s» указан дважды", n))
+			}
+			at = append(at, i)
+		}
+		if names == nil {
+			for i := range t.Columns {
+				at = append(at, i+1)
+			}
+		}
+		var given [][]any
+		if sub != nil {
+			_, given = e.query(sub)
+		} else {
+			v := &sqlEnv{e: e}
+			for _, list := range values {
+				row := make([]any, len(list))
+				for i, x := range list {
+					row[i] = v.eval(x)
+				}
+				given = append(given, row)
+			}
+		}
+		rows := e.load(t)
+		ids := map[int64]bool{}
+		for _, r := range rows {
+			ids[r[0].(int64)] = true
+		}
+		old := len(rows)
+		for _, g := range given {
+			row := make([]any, len(t.Columns)+1)
+			for i, c := range t.Columns {
+				row[i+1] = c.initial()
+			}
+			to := at
+			if names == nil && len(g) == len(at)+1 { // первым значением дали и id
+				to = append([]int{0}, at...)
+			}
+			if len(g) != len(to) {
+				panic(sqlErrorf("столбцов %d, а значений %d", len(to), len(g)))
+			}
+			for k, i := range to {
+				if i > 0 {
+					row[i] = t.Columns[i-1].coerce(g[k])
+				} else if g[k] != nil {
+					row[0] = sqlColumn{Name: "id", Type: "INTEGER"}.coerce(g[k])
+				}
+			}
+			id, ok := row[0].(int64)
+			if !ok {
+				id = max(t.Next, 1)
+			}
+			if id < 1 || id >= 1e12 || ids[id] {
+				panic(sqlErrorf("номер id %d уже занят или не подходит", id))
+			}
+			row[0], ids[id] = id, true
+			t.Next = max(t.Next, id+1)
+			t.check(row)
+			rows = append(rows, row)
+		}
+		t.unique(rows)
+		added := rows[old:]
+		e.commit(func(tx *dbTx) {
+			for _, row := range added {
+				tx.Put(t.coll(), sqlRowKey(row[0].(int64)), t.doc(row))
+			}
+			tx.Put(sqlSchemaColl, t.key(), t)
+		})
+		res := &sqlResult{Affected: len(added), Note: fmt.Sprintf("Добавлено строк: %d.", len(added))}
+		if len(added) > 0 {
+			res.LastID = added[len(added)-1][0].(int64)
+		}
+		return res
+	}}
+}
+
+func (p *sqlParser) update() sqlStmt {
+	e, name := p.e, p.name("имя таблицы")
+	p.expect("SET")
+	var names []string
+	var vals []sqlExpr
+	for {
+		names = append(names, p.name("имя столбца"))
+		p.expect("=")
+		vals = append(vals, p.expr())
+		if !p.accept(",") {
+			break
+		}
+	}
+	var where sqlExpr
+	if p.accept("WHERE") {
+		where = p.expr()
+	}
+	return sqlStmt{write: true, run: func() *sqlResult {
+		t := e.mustTable(name)
+		at := make([]int, len(names))
+		for i, n := range names {
+			if at[i] = t.mustColumn(n); at[i] == 0 {
+				panic(sqlErr("столбец id менять нельзя"))
+			}
+		}
+		v := tableEnv(e, t)
+		rows := e.load(t)
+		var changed [][]any
+		for k, row := range rows {
+			v.row = row
+			if where != nil && !sqlTrue(v.eval(where)) {
+				continue
+			}
+			upd := slices.Clone(row)
+			for i, x := range vals {
+				upd[at[i]] = t.Columns[at[i]-1].coerce(v.eval(x))
+			}
+			t.check(upd)
+			rows[k] = upd
+			changed = append(changed, upd)
+		}
+		t.unique(rows)
+		e.commit(func(tx *dbTx) {
+			for _, row := range changed {
+				tx.Put(t.coll(), sqlRowKey(row[0].(int64)), t.doc(row))
+			}
+		})
+		return &sqlResult{Affected: len(changed), Note: fmt.Sprintf("Изменено строк: %d.", len(changed))}
+	}}
+}
+
+// ============================================================================
+// ПОЧТА: разбор письма
+//
+// Части письма — это куски исходных байтов без копирования: IMAP отдаёт их
+// ровно такими, какими они пришли.
+// ============================================================================
+
+type mimePart struct {
+	Raw     []byte // заголовок и тело
+	HeadLen int
+	Head    []mailHeader // значения развёрнуты в одну строку, но не расшифрованы
+	Type    string       // text/plain
+	Params  map[string]string
+	Parts   []*mimePart // у multipart — части, у message/rfc822 — вложенное письмо
+}
+
+func (p *mimePart) head() []byte { return p.Raw[:p.HeadLen] }
+func (p *mimePart) body() []byte { return p.Raw[p.HeadLen:] }
+
+func (p *mimePart) multipart() bool {
+	return strings.HasPrefix(p.Type, "multipart/") && len(p.Parts) > 0
+}
+
+func (p *mimePart) get(name string) string {
+	for _, h := range p.Head {
+		if strings.EqualFold(h.Name, name) {
+			return h.Value
+		}
+	}
+	return ""
+}
+
+// splitHeaders делит заголовок на поля вместе с их переносами строк и
+// возвращает место, где начинается тело.
+func splitHeaders(raw []byte) ([]string, int) {
+	var out []string
+	for i := 0; i < len(raw); {
+		end := len(raw)
+		if n := bytes.IndexByte(raw[i:], '\n'); n >= 0 {
+			end = i + n + 1
+		}
+		line := string(raw[i:end])
+		i = end
+		if line == "\r\n" || line == "\n" {
+			return out, i
+		}
+		if (line[0] == ' ' || line[0] == '\t') && len(out) > 0 {
+			out[len(out)-1] += line
+		} else {
+			out = append(out, line)
+		}
+	}
+	return out, len(raw)
+}
+
+var unfold = strings.NewReplacer("\r", "", "\n", "", "\t", " ")
+
+func parseMIME(raw []byte) *mimePart { return parseMIMEPart(raw, 0) }
+
+func parseMIMEPart(raw []byte, depth int) *mimePart {
+	p := &mimePart{Raw: raw, Type: "text/plain", Params: map[string]string{}}
+	fields, n := splitHeaders(raw)
+	p.HeadLen = n
+	for _, f := range fields {
+		if k, v, ok := strings.Cut(f, ":"); ok {
+			p.Head = append(p.Head, mailHeader{Name: strings.TrimSpace(k), Value: strings.TrimSpace(unfold.Replace(v))})
+		}
+	}
+	if ct := p.get("Content-Type"); ct != "" {
+		p.Type, p.Params = mediaType(ct)
+	}
+	if depth > 15 {
+		return p
+	}
+	switch {
+	case strings.HasPrefix(p.Type, "multipart/") && p.Params["boundary"] != "":
+		for _, b := range splitMultipart(p.body(), p.Params["boundary"]) {
+			if len(p.Parts) == 200 {
+				break
+			}
+			p.Parts = append(p.Parts, parseMIMEPart(b, depth+1))
+		}
+	case p.Type == "message/rfc822":
+		p.Parts = []*mimePart{parseMIMEPart(p.body(), depth+1)}
+	}
+	return p
+}
+
+// mediaType терпит ошибки, с которыми mime.ParseMediaType отказывается
+// работать: такие письма приходят.
+func mediaType(s string) (string, map[string]string) {
+	if t, params, err := mime.ParseMediaType(s); err == nil && strings.Contains(t, "/") {
+		return t, params
+	}
+	params := map[string]string{}
+	first, rest, _ := strings.Cut(s, ";")
+	for f := range strings.SplitSeq(rest, ";") {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			params[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+		}
+	}
+	t := strings.ToLower(strings.TrimSpace(first))
+	if strings.Count(t, "/") != 1 || strings.ContainsAny(t, " \"()<>@,\\") {
+		t = "text/plain"
+	}
+	return t, params
+}
+
+func splitMultipart(body []byte, boundary string) [][]byte {
+	delim := []byte("--" + boundary)
+	var out [][]byte
+	start := -1
+	for i := 0; i < len(body); {
+		end := len(body)
+		if n := bytes.IndexByte(body[i:], '\n'); n >= 0 {
+			end = i + n + 1
+		}
+		if line := body[i:end]; bytes.HasPrefix(line, delim) {
+			rest := string(bytes.TrimRight(line[len(delim):], " \t\r\n"))
+			if rest == "" || rest == "--" {
+				if start >= 0 {
+					stop := max(i, start) // перевод строки перед границей — часть границы
+					if stop > start && body[stop-1] == '\n' {
+						stop--
+					}
+					if stop > start && body[stop-1] == '\r' {
+						stop--
+					}
+					out = append(out, body[start:stop])
+				}
+				if rest == "--" {
+					return out
+				}
+				start = end
+			}
+		}
+		i = end
+	}
+	if start >= 0 && start < len(body) {
+		out = append(out, body[start:]) // письмо оборвалось без закрывающей границы
+	}
+	return out
+}
+
+// decoded — тело части без base64 и quoted-printable.
+func (p *mimePart) decoded() []byte {
+	body := p.body()
+	switch strings.ToLower(p.get("Content-Transfer-Encoding")) {
+	case "base64":
+		clean := make([]byte, 0, len(body))
+		for _, c := range body {
+			if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' {
+				clean = append(clean, c)
+			}
+		}
+		out := make([]byte, base64.RawStdEncoding.DecodedLen(len(clean)))
+		n, _ := base64.RawStdEncoding.Decode(out, clean)
+		return out[:n]
+	case "quoted-printable":
+		out, _ := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
+		return out
+	}
+	return body
+}
+
+func (p *mimePart) text() string { return toUTF8(p.decoded(), p.Params["charset"]) }
+
+func (p *mimePart) filename() string {
+	disp := p.get("Content-Disposition")
+	_, params, err := mime.ParseMediaType(disp)
+	if err != nil {
+		_, rest, _ := strings.Cut(disp, ";")
+		_, params = mediaType("x/x;" + rest)
+	}
+	name := params["filename"]
+	if name == "" {
+		name = p.Params["name"]
+	}
+	name = oneLine(decodeHeader(name), 150)
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	return name
+}
+
+func (p *mimePart) attachment() bool {
+	return strings.HasPrefix(strings.ToLower(p.get("Content-Disposition")), "attachment")
+}
+
+// leaves — части, у которых нет вложенных, по порядку.
+func (p *mimePart) leaves() []*mimePart {
+	if !p.multipart() {
+		return []*mimePart{p}
+	}
+	var out []*mimePart
+	for _, c := range p.Parts {
+		out = append(out, c.leaves()...)
+	}
+	return out
+}
+
+// mailFile — вложение. N — его номер среди leaves.
+type mailFile struct {
+	N    int
+	Name string
+	Type string
+	Size int
+	CID  string
+}
+
+// mailView — письмо для показа.
+type mailView struct {
+	Text  string
+	HTML  string // ещё не очищен
+	Files []mailFile
+}
+
+func (p *mimePart) view() mailView {
+	var v mailView
+	rich := false
+	n := -1
+	var walk func(p *mimePart, alt bool)
+	walk = func(p *mimePart, alt bool) {
+		if p.multipart() {
+			for _, c := range p.Parts {
+				walk(c, alt || p.Type == "multipart/alternative")
+			}
+			return
+		}
+		n++
+		plain, web := p.Type == "text/plain", p.Type == "text/html"
+		if (plain || web) && !p.attachment() && p.filename() == "" {
+			t := p.text()
+			if web {
+				rich = true
+				v.HTML += t
+				return
+			}
+			v.Text += t + "\n"
+			if !alt { // обычный текст рядом с HTML, например подпись рассылки
+				v.HTML += "<pre>" + html.EscapeString(t) + "</pre>"
+			}
+			return
+		}
+		f := mailFile{N: n, Name: p.filename(), Type: p.Type, Size: len(p.decoded()), CID: strings.Trim(p.get("Content-Id"), "<> ")}
+		if f.Name == "" {
+			switch ext, _ := mime.ExtensionsByType(p.Type); {
+			case p.Type == "message/rfc822":
+				f.Name = "Письмо.eml"
+			case len(ext) > 0:
+				f.Name = "Файл" + ext[0]
+			default:
+				f.Name = "Файл"
+			}
+		}
+		v.Files = append(v.Files, f)
+	}
+	walk(p, false)
+	if !rich {
+		v.HTML = ""
+	}
+	v.Text = strings.TrimSpace(strings.ReplaceAll(v.Text, "\r\n", "\n"))
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Кодировки
+// ---------------------------------------------------------------------------
+
+var (
+	cp1251 = []rune("ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\uFFFD™љ›њќћџ\u00A0ЎўЈ¤Ґ¦§Ё©Є«¬\u00AD®Ї°±Ііґµ¶·ё№є»јЅѕї" +
+		"АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя")
+	koi8r = []rune("─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓⌠■∙√≈≤≥\u00A0⌡°²·÷═║╒ё╓╔╕╖╗╘╙╚╛╜╝╞╟╠╡Ё╢╣╤╥╦╧╨╩╪╫╬©" +
+		"юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ")
+	cp1252 = []rune("€\uFFFD‚ƒ„…†‡ˆ‰Š‹Œ\uFFFDŽ\uFFFD\uFFFD‘’“”•–—˜™š›œ\uFFFDžŸ")
+)
+
+// toUTF8 переводит текст письма в UTF-8. Если кодировка не указана или
+// указана неверно, русский текст считается windows-1251.
+func toUTF8(b []byte, charset string) string {
+	table := []rune(nil)
+	switch strings.ToLower(strings.TrimSpace(charset)) {
+	case "windows-1251", "cp1251", "cp-1251", "win-1251", "x-cp1251":
+		table = cp1251
+	case "koi8-r", "koi8-u", "koi8", "cskoi8r":
+		table = koi8r
+	case "iso-8859-1", "latin1", "windows-1252", "cp1252", "iso-8859-15":
+		table = cp1252
+	case "", "utf-8", "utf8", "us-ascii", "ascii", "unicode-1-1-utf-8":
+		if utf8.Valid(b) {
+			return string(b)
+		}
+		table = cp1251
+	default:
+		return strings.ToValidUTF8(string(b), "\uFFFD")
+	}
+	var out strings.Builder
+	out.Grow(len(b) * 2)
+	for _, c := range b {
+		switch i := int(c) - 0x80; {
+		case i < 0:
+			out.WriteByte(c)
+		case i < len(table):
+			out.WriteRune(table[i])
+		default:
+			out.WriteRune(rune(c)) // вторая половина latin-1 совпадает с Юникодом
+		}
+	}
+	return out.String()
+}
+
+var headerDecoder = mime.WordDecoder{CharsetReader: func(charset string, in io.Reader) (io.Reader, error) {
+	b, err := io.ReadAll(in)
+	return strings.NewReader(toUTF8(b, charset)), err
+}}
+
+// decodeHeader: =?utf-8?B?…?= → обычный текст.
+func decodeHeader(s string) string {
+	if !utf8.ValidString(s) {
+		s = toUTF8([]byte(s), "")
+	}
+	if d, err := headerDecoder.DecodeHeader(s); err == nil {
+		return d
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Адреса
+// ---------------------------------------------------------------------------
+
+// mailAddrs разбирает список адресов на пары: имя (как записано) и адрес.
+func mailAddrs(s string) [][2]string {
+	var out [][2]string
+	var cur strings.Builder
+	quote, angle, comment := false, false, 0
+	flush := func() {
+		t := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if t == "" {
+			return
+		}
+		name, addr := "", t
+		if i := strings.LastIndexByte(t, '<'); i >= 0 {
+			name, addr = strings.TrimSpace(t[:i]), strings.TrimSuffix(t[i+1:], ">")
+		}
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(name[1 : len(name)-1])
+		}
+		out = append(out, [2]string{name, strings.TrimSpace(addr)})
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case comment > 0:
+			if c == '(' {
+				comment++
+			} else if c == ')' {
+				comment--
+			}
+			continue
+		case quote:
+			if c == '\\' && i+1 < len(s) {
+				cur.WriteByte(c)
+				i++
+				c = s[i]
+			} else if c == '"' {
+				quote = false
+			}
+		case c == '"':
+			quote = true
+		case c == '(':
+			comment++
+			continue
+		case c == '<':
+			angle = true
+		case c == '>':
+			angle = false
+		case (c == ',' || c == ';') && !angle:
+			flush()
+			continue
+		case c == ':' && !angle: // «Друзья: a@b, c@d;» — название группы не нужно
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
+}
+
+// showAddrs — адреса для показа человеку.
+func showAddrs(s string) string {
+	var out []string
+	for _, a := range mailAddrs(s) {
+		name := oneLine(decodeHeader(a[0]), 100)
+		switch {
+		case name == "" || name == a[1]:
+			out = append(out, oneLine(decodeHeader(a[1]), 200))
+		default:
+			out = append(out, name+" <"+oneLine(a[1], 200)+">")
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// domainOf — часть адреса после @, в нижнем регистре.
+func domainOf(addr string) string {
+	return strings.ToLower(strings.TrimSuffix(addr[strings.LastIndexByte(addr, '@')+1:], "."))
+}
+
+// ============================================================================
+// ПОЧТА: ящики и письма
+//
+// Письмо целиком лежит в файле mailstore/box_<ящик>/<номер>.eml, а то, что
+// нужно для списков (от кого, тема, отметки), — в базе и в памяти. Записи в
+// памяти не меняются: вместо старой ставится новая, поэтому читать их можно
+// без блокировки.
+// ============================================================================
+
+const (
+	mailQuota   int64 = 5 << 30  // место на один ящик
+	mailMaxSize       = 35 << 20 // одно письмо
+	mailPerHour       = 500      // сколько адресатов в час у одного ящика
+)
+
+type mailBox struct {
+	Local   string    `json:"local"` // до @; домен — из настроек сайта
+	Name    string    `json:"name"`
+	Hash    string    `json:"hash"`
+	Aliases []string  `json:"aliases"` // другие имена ящика; "*" — все остальные письма домена
+	Forward string    `json:"forward"`
+	Sign    string    `json:"sign"`
+	Created time.Time `json:"created"`
+}
+
+// mailItem — письмо в ящике.
+type mailItem struct {
+	ID       string    `json:"id"`
+	Box      string    `json:"box"`
+	Folder   string    `json:"folder"`
+	UID      uint32    `json:"uid"`
+	From     string    `json:"from"`
+	To       string    `json:"to"`
+	Subject  string    `json:"subject"`
+	Snippet  string    `json:"snippet"`
+	MsgID    string    `json:"msgid"`
+	Note     string    `json:"note,omitempty"` // почему письму не доверяем
+	Date     time.Time `json:"date"`
+	Received time.Time `json:"received"`
+	Moved    time.Time `json:"moved"`
+	Size     int64     `json:"size"`
+	Files    int       `json:"files"`
+	Seen     bool      `json:"seen"`
+	Answered bool      `json:"answered"`
+	Flagged  bool      `json:"flagged"`
+	Deleted  bool      `json:"deleted"`
+	Draft    bool      `json:"draft"`
+}
+
+type mailDir struct {
+	Box   string `json:"box"`
+	Name  string `json:"name"`
+	Valid uint32 `json:"valid"`
+	Next  uint32 `json:"next"`
+
+	items []*mailItem // по возрастанию UID
+}
+
+func (d *mailDir) key() string { return d.Box + "/" + d.Name }
+
+var mailFolders = [][2]string{{"INBOX", "Входящие"}, {"Sent", "Отправленные"}, {"Drafts", "Черновики"},
+	{"Junk", "Спам"}, {"Trash", "Корзина"}}
+
+func folderTitle(name string) string {
+	for _, f := range mailFolders {
+		if f[0] == name {
+			return f[1]
+		}
+	}
+	return name
+}
+
+func systemFolder(name string) bool { return folderTitle(name) != name }
+
+type mailStore struct {
+	app   *siteApp
+	guard failGuard
+
+	mu    sync.RWMutex
+	boxes map[string]*mailBox // имя до @ -> ящик
+	dirs  map[string]*mailDir // ящик/папка
+	byID  map[string]*mailItem
+	subs  map[chan struct{}]string // кто ждёт новых писем (IMAP IDLE)
+	sent  map[string]hourCount
+}
+
+type hourCount struct {
+	hour int64
+	n    int
+}
+
+func newMailStore(a *siteApp) *mailStore {
+	return &mailStore{app: a, boxes: map[string]*mailBox{}, dirs: map[string]*mailDir{}, byID: map[string]*mailItem{},
+		subs: map[chan struct{}]string{}, sent: map[string]hourCount{}}
+}
+
+func (s *mailStore) load() {
+	boxes, dirs, byID := map[string]*mailBox{}, map[string]*mailDir{}, map[string]*mailItem{}
+	for _, res := range s.app.db.Find("mailboxes", dbQuery{}) {
+		b := new(mailBox)
+		if json.Unmarshal(res.Doc, b) == nil {
+			boxes[b.Local] = b
+		}
+	}
+	for _, res := range s.app.db.Find("mailfolders", dbQuery{}) {
+		d := new(mailDir)
+		if json.Unmarshal(res.Doc, d) == nil && boxes[d.Box] != nil {
+			dirs[d.key()] = d
+		}
+	}
+	for _, res := range s.app.db.Find("mailmsgs", dbQuery{}) {
+		it := new(mailItem)
+		if json.Unmarshal(res.Doc, it) != nil {
+			continue
+		}
+		if d := dirs[it.Box+"/"+it.Folder]; d != nil {
+			it.ID = res.ID
+			d.items = append(d.items, it)
+			byID[it.ID] = it
+		}
+	}
+	for _, d := range dirs {
+		slices.SortFunc(d.items, func(x, y *mailItem) int { return int(int64(x.UID) - int64(y.UID)) })
+	}
+	s.mu.Lock()
+	s.boxes, s.dirs, s.byID = boxes, dirs, byID
+	s.mu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// Ящики
+// ---------------------------------------------------------------------------
+
+func (s *mailStore) address(b *mailBox) string { return b.Local + "@" + s.app.settings().Domain }
+
+func (s *mailStore) box(local string) *mailBox {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.boxes[local]
+}
+
+func (s *mailStore) list() []*mailBox {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []*mailBox
+	for _, k := range slices.Sorted(maps.Keys(s.boxes)) {
+		out = append(out, s.boxes[k])
+	}
+	return out
+}
+
+func (s *mailStore) ours(domain string) bool {
+	d := s.app.settings().Domain
+	return d != "" && strings.EqualFold(domain, d)
+}
+
+// resolve находит ящик для адреса: по имени, по другим именам, по «*».
+func (s *mailStore) resolve(addr string) *mailBox {
+	at := strings.LastIndexByte(addr, '@')
+	if at <= 0 || !s.ours(domainOf(addr)) {
+		return nil
+	}
+	local := strings.ToLower(addr[:at])
+	if i := strings.IndexByte(local, '+'); i > 0 { // info+shop@… приходит на info@…
+		local = local[:i]
+	}
+	var rest, first *mailBox
+	for _, b := range s.list() {
+		if b.Local == local || slices.Contains(b.Aliases, local) {
+			return b
+		}
+		if slices.Contains(b.Aliases, "*") {
+			rest = b
+		}
+		if first == nil || b.Created.Before(first.Created) {
+			first = b
+		}
+	}
+	if rest == nil && (local == "postmaster" || local == "abuse") {
+		return first // эти адреса обязан принимать любой почтовый сервер
+	}
+	return rest
+}
+
+// owns: может ли ящик писать от этого адреса.
+func (s *mailStore) owns(b *mailBox, addr string) bool {
+	at := strings.LastIndexByte(addr, '@')
+	if at <= 0 || !s.ours(domainOf(addr)) {
+		return false
+	}
+	local := strings.ToLower(addr[:at])
+	return local == b.Local || slices.Contains(b.Aliases, local)
+}
+
+var mailLocal = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// saveBox создаёт или меняет ящик. Пустой пароль не меняет прежний.
+func (s *mailStore) saveBox(b mailBox, pass string) error {
+	b.Local = strings.ToLower(strings.TrimSpace(b.Local))
+	if !mailLocal.MatchString(b.Local) || strings.Contains(b.Local, "..") || strings.HasSuffix(b.Local, ".") {
+		return errors.New("Имя ящика — латинские буквы, цифры, точка, дефис, например info.")
+	}
+	if b.Forward = strings.TrimSpace(b.Forward); b.Forward != "" {
+		if b.Forward = addrOnly(b.Forward); b.Forward == "" {
+			return errors.New("Адрес для пересылки записан неправильно.")
+		}
+	}
+	if pass != "" {
+		if err := checkPassword(pass); err != nil {
+			return err
+		}
+		b.Hash = hashPassword(pass)
+	}
+	b.Name, b.Sign = oneLine(b.Name, 80), cutText(b.Sign, 2000)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.boxes[b.Local]
+	if old != nil {
+		b.Created = old.Created
+		if b.Hash == "" {
+			b.Hash = old.Hash
+		}
+	} else if b.Created = time.Now(); b.Hash == "" {
+		return errors.New("Задайте пароль ящика.")
+	}
+	var aliases []string
+	for _, a := range b.Aliases {
+		if a = strings.ToLower(strings.TrimSpace(a)); a == "" || a == b.Local || slices.Contains(aliases, a) {
+			continue
+		}
+		if a != "*" && !mailLocal.MatchString(a) {
+			return fmt.Errorf("Имя «%s» не подходит: латинские буквы, цифры, точка, дефис или *.", cutText(a, 40))
+		}
+		for _, o := range s.boxes {
+			if o.Local != b.Local && (o.Local == a || slices.Contains(o.Aliases, a)) {
+				return fmt.Errorf("Имя «%s» уже занято ящиком %s.", a, o.Local)
+			}
+		}
+		aliases = append(aliases, a)
+	}
+	b.Aliases = aliases
+	if old == nil {
+		for _, o := range s.boxes {
+			if slices.Contains(o.Aliases, b.Local) {
+				return fmt.Errorf("Имя «%s» уже занято ящиком %s.", b.Local, o.Local)
+			}
+		}
+	}
+	if err := os.MkdirAll(s.dir(b.Local), 0o700); err != nil {
+		return err
+	}
+	if _, err := s.app.db.Put("mailboxes", b.Local, b); err != nil {
+		return err
+	}
+	s.boxes[b.Local] = &b
+	for _, f := range mailFolders {
+		if _, err := s.dirLocked(b.Local, f[0], true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *mailStore) deleteBox(local string) error {
+	s.mu.Lock()
+	if s.boxes[local] == nil {
+		s.mu.Unlock()
+		return errors.New("Такого ящика нет.")
+	}
+	err := s.app.db.Tx(func(tx *dbTx) error {
+		for id, it := range s.byID {
+			if it.Box == local {
+				tx.Delete("mailmsgs", id)
+			}
+		}
+		for k, d := range s.dirs {
+			if d.Box == local {
+				tx.Delete("mailfolders", k)
+			}
+		}
+		tx.Delete("mailboxes", local)
+		return nil
+	})
+	if err == nil {
+		maps.DeleteFunc(s.byID, func(_ string, it *mailItem) bool { return it.Box == local })
+		maps.DeleteFunc(s.dirs, func(_ string, d *mailDir) bool { return d.Box == local })
+		delete(s.boxes, local)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, res := range s.app.db.Find("sessions", dbQuery{Eq: map[string]string{"box": local}}) {
+		_ = s.app.db.Delete("sessions", res.ID)
+	}
+	return os.RemoveAll(s.dir(local)) // имя проверено при создании ящика
+}
+
+var (
+	errMailLogin   = errors.New("Неверный адрес или пароль.")
+	errMailBlocked = errors.New("Слишком много неверных паролей. Подождите 15 минут.")
+)
+
+// login проверяет адрес (или имя до @) и пароль ящика.
+func (s *mailStore) login(ctx context.Context, ip netip.Addr, user, pass string) (*mailBox, error) {
+	if s.guard.blocked(ip) {
+		return nil, errMailBlocked
+	}
+	user = strings.ToLower(strings.TrimSpace(user))
+	local, domain, full := strings.Cut(user, "@")
+	var b *mailBox
+	if !full || s.ours(domain) {
+		b = s.box(local)
+	}
+	hash := ""
+	if b != nil {
+		hash = b.Hash
+	}
+	if hash == "" {
+		hash = dummyPasswordHash()
+	}
+	ok := basicAuthVerifier().verify(ctx, "mail:"+local, pass, hash) && b != nil && b.Hash != ""
+	s.guard.result(ip, ok)
+	if !ok {
+		return nil, errMailLogin
+	}
+	return b, nil
+}
+
+// failGuard: после десяти неверных паролей подряд адрес ждёт 15 минут.
+// Верный пароль обнуляет счёт, поэтому телефон, который часто входит, не страдает.
+type failGuard struct {
+	mu sync.Mutex
+	m  map[netip.Prefix]failState
+}
+
+type failState struct {
+	n     int
+	until time.Time
+}
+
+func (g *failGuard) blocked(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.m[rateLimitKey(ip)]
+	return st.n >= 10 && time.Now().Before(st.until)
+}
+
+func (g *failGuard) result(ip netip.Addr, ok bool) {
+	if !ip.IsValid() {
+		return
+	}
+	k := rateLimitKey(ip)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ok {
+		delete(g.m, k)
+		return
+	}
+	if g.m == nil || len(g.m) > 50_000 {
+		g.m = map[netip.Prefix]failState{}
+	}
+	st := g.m[k]
+	if time.Now().After(st.until) {
+		st.n = 0
+	}
+	g.m[k] = failState{n: st.n + 1, until: time.Now().Add(15 * time.Minute)}
+}
+
+// ---------------------------------------------------------------------------
+// Письма
+// ---------------------------------------------------------------------------
+
+func (s *mailStore) dir(local string) string {
+	return filepath.Join(s.app.dir, "mailstore", "box_"+local)
+}
+
+func (s *mailStore) file(it *mailItem) string { return filepath.Join(s.dir(it.Box), it.ID+".eml") }
+
+func (s *mailStore) raw(it *mailItem) ([]byte, error) { return os.ReadFile(s.file(it)) }
+
+// dirLocked находит папку, а с create ещё и создаёт её.
+func (s *mailStore) dirLocked(box, name string, create bool) (*mailDir, error) {
+	if d := s.dirs[box+"/"+name]; d != nil {
+		return d, nil
+	}
+	if !create || s.boxes[box] == nil {
+		return nil, errors.New("Такой папки нет.")
+	}
+	d := &mailDir{Box: box, Name: name, Valid: uint32(time.Now().Unix()), Next: 1}
+	if _, err := s.app.db.Put("mailfolders", d.key(), d); err != nil {
+		return nil, err
+	}
+	s.dirs[d.key()] = d
+	return d, nil
+}
+
+// folder — письма папки по порядку и её номера для IMAP.
+func (s *mailStore) folder(box, name string) (items []*mailItem, valid, next uint32, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d := s.dirs[box+"/"+name]
+	if d == nil {
+		return nil, 0, 0, false
+	}
+	return slices.Clone(d.items), d.Valid, d.Next, true
+}
+
+// folders — имена папок: сначала обычные, потом свои по алфавиту.
+func (s *mailStore) folders(box string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var own []string
+	for _, d := range s.dirs {
+		if d.Box == box && !systemFolder(d.Name) {
+			own = append(own, d.Name)
+		}
+	}
+	slices.Sort(own)
+	var out []string
+	for _, f := range mailFolders {
+		out = append(out, f[0])
+	}
+	return append(out, own...)
+}
+
+func (s *mailStore) get(box, id string) *mailItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if it := s.byID[id]; it != nil && it.Box == box {
+		return it
+	}
+	return nil
+}
+
+func (s *mailStore) unread(box, folder string) int {
+	items, _, _, _ := s.folder(box, folder)
+	n := 0
+	for _, it := range items {
+		if !it.Seen {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *mailStore) usage(box string) (count int, size int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, it := range s.byID {
+		if it.Box == box {
+			count, size = count+1, size+it.Size
+		}
+	}
+	return count, size
+}
+
+// describe заполняет поля письма по его содержимому.
+func (it *mailItem) describe(raw []byte) {
+	p := parseMIME(raw)
+	v := p.view()
+	to := p.get("To")
+	if cc := p.get("Cc"); cc != "" {
+		to += ", " + cc
+	}
+	it.From, it.To = cutText(showAddrs(p.get("From")), 300), cutText(showAddrs(to), 500)
+	it.Subject = oneLine(decodeHeader(p.get("Subject")), 300)
+	it.MsgID = cutText(strings.Trim(p.get("Message-Id"), "<> "), 300)
+	it.Size, it.Files = int64(len(raw)), len(v.Files)
+	if it.Date, _ = netmail.ParseDate(p.get("Date")); it.Date.IsZero() {
+		it.Date = it.Received
+	}
+	text := v.Text
+	if text == "" {
+		text = html.UnescapeString(plainText(sanitizeHTML(v.HTML, true), 400))
+	}
+	it.Snippet = oneLine(text, 160)
+}
+
+// writeSynced: когда мы ответили «принято», письмо уже на диске.
+func writeSynced(name string, data []byte) error {
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
+}
+
+// add кладёт письмо в папку. В it можно передать отметки и время.
+func (s *mailStore) add(box, folder string, raw []byte, it mailItem) (*mailItem, error) {
+	if _, used := s.usage(box); used+int64(len(raw)) > mailQuota {
+		return nil, errors.New("В ящике кончилось место.")
+	}
+	it.ID, it.Box, it.Folder = randomID()+randomID(), box, folder
+	if it.Received.IsZero() {
+		it.Received = time.Now()
+	}
+	it.describe(raw)
+	if err := writeSynced(s.file(&it), raw); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	d, err := s.dirLocked(box, folder, true)
+	if err == nil {
+		it.UID = d.Next
+		d.Next++
+		err = s.app.db.Tx(func(tx *dbTx) error {
+			tx.Put("mailmsgs", it.ID, it)
+			tx.Put("mailfolders", d.key(), d)
+			return nil
+		})
+		if err != nil {
+			d.Next--
+		} else {
+			d.items = append(d.items, &it)
+			s.byID[it.ID] = &it
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		_ = os.Remove(s.file(&it))
+		return nil, err
+	}
+	s.notify(box)
+	return &it, nil
+}
+
+// update меняет отметки писем.
+func (s *mailStore) update(box string, ids []string, fn func(*mailItem)) error {
+	s.mu.Lock()
+	var changed []*mailItem
+	for _, id := range ids {
+		old := s.byID[id]
+		if old == nil || old.Box != box {
+			continue
+		}
+		it := *old
+		fn(&it)
+		if it != *old {
+			changed = append(changed, &it)
+		}
+	}
+	var err error
+	if len(changed) > 0 {
+		err = s.app.db.Tx(func(tx *dbTx) error {
+			for _, it := range changed {
+				tx.Put("mailmsgs", it.ID, it)
+			}
+			return nil
+		})
+	}
+	if err == nil {
+		for _, it := range changed {
+			s.byID[it.ID] = it
+			if d := s.dirs[it.Box+"/"+it.Folder]; d != nil {
+				if i := slices.IndexFunc(d.items, func(x *mailItem) bool { return x.ID == it.ID }); i >= 0 {
+					d.items[i] = it
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	if len(changed) > 0 {
+		s.notify(box)
+	}
+	return err
+}
+
+// move переносит письма в другую папку и возвращает новые номера: старый -> новый.
+func (s *mailStore) move(box string, ids []string, folder string) (map[uint32]uint32, error) {
+	uids := map[uint32]uint32{}
+	s.mu.Lock()
+	dst, err := s.dirLocked(box, folder, true)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	first := dst.Next
+	var moved []*mailItem
+	for _, id := range ids {
+		old := s.byID[id]
+		if old == nil || old.Box != box || old.Folder == folder {
+			continue
+		}
+		it := *old
+		it.Folder, it.UID, it.Moved, it.Deleted = folder, dst.Next, time.Now(), false
+		dst.Next++
+		uids[old.UID] = it.UID
+		moved = append(moved, &it)
+	}
+	if len(moved) > 0 {
+		err = s.app.db.Tx(func(tx *dbTx) error {
+			for _, it := range moved {
+				tx.Put("mailmsgs", it.ID, it)
+			}
+			tx.Put("mailfolders", dst.key(), dst)
+			return nil
+		})
+	}
+	if err != nil {
+		dst.Next = first
+	} else {
+		s.forgetLocked(box, moved)
+		for _, it := range moved {
+			s.byID[it.ID] = it
+			dst.items = append(dst.items, it)
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	s.notify(box)
+	return uids, nil
+}
+
+// forgetLocked убирает письма из списков папок.
+func (s *mailStore) forgetLocked(box string, items []*mailItem) {
+	gone := map[string]bool{}
+	for _, it := range items {
+		gone[it.ID] = true
+		delete(s.byID, it.ID)
+	}
+	for _, d := range s.dirs {
+		if d.Box == box {
+			// Новый срез: старый могли отдать читателю.
+			keep := make([]*mailItem, 0, len(d.items))
+			for _, it := range d.items {
+				if !gone[it.ID] {
+					keep = append(keep, it)
+				}
+			}
+			d.items = keep
+		}
+	}
+}
+
+// copyTo кладёт копии писем в папку.
+func (s *mailStore) copyTo(box string, ids []string, folder string) (map[uint32]uint32, error) {
+	uids := map[uint32]uint32{}
+	for _, id := range ids {
+		old := s.get(box, id)
+		if old == nil {
+			continue
+		}
+		raw, err := s.raw(old)
+		if err != nil {
+			return uids, err
+		}
+		it, err := s.add(box, folder, raw, mailItem{Received: old.Received, Note: old.Note, Seen: old.Seen,
+			Answered: old.Answered, Flagged: old.Flagged, Draft: old.Draft, Moved: time.Now()})
+		if err != nil {
+			return uids, err
+		}
+		uids[old.UID] = it.UID
+	}
+	return uids, nil
+}
+
+// remove удаляет письма совсем.
+func (s *mailStore) remove(box string, ids []string) error {
+	s.mu.Lock()
+	var gone []*mailItem
+	for _, id := range ids {
+		if it := s.byID[id]; it != nil && it.Box == box {
+			gone = append(gone, it)
+		}
+	}
+	var err error
+	if len(gone) > 0 {
+		err = s.app.db.Tx(func(tx *dbTx) error {
+			for _, it := range gone {
+				tx.Delete("mailmsgs", it.ID)
+			}
+			return nil
+		})
+	}
+	if err == nil {
+		s.forgetLocked(box, gone)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, it := range gone {
+		_ = os.Remove(s.file(it))
+	}
+	s.notify(box)
+	return nil
+}
+
+func (s *mailStore) createFolder(box, name string) error {
+	name = strings.Trim(strings.TrimSpace(name), "/")
+	if name == "" || len([]rune(name)) > 60 || strings.ContainsAny(name, "\r\n\x00%*\"\\") {
+		return errors.New("Такое имя папки не подходит.")
+	}
+	for seg := range strings.SplitSeq(name, "/") {
+		if seg = strings.TrimSpace(seg); seg == "" || seg == "." || seg == ".." {
+			return errors.New("Такое имя папки не подходит.")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, d := range s.dirs {
+		if d.Box == box {
+			if strings.EqualFold(d.Name, name) {
+				return errors.New("Такая папка уже есть.")
+			}
+			n++
+		}
+	}
+	if n >= 200 {
+		return errors.New("Слишком много папок.")
+	}
+	_, err := s.dirLocked(box, name, true)
+	return err
+}
+
+func (s *mailStore) deleteFolder(box, name string) error {
+	if systemFolder(name) {
+		return errors.New("Эту папку удалить нельзя.")
+	}
+	items, _, _, ok := s.folder(box, name)
+	if !ok {
+		return errors.New("Такой папки нет.")
+	}
+	var ids []string
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	if len(ids) > 0 {
+		if _, err := s.move(box, ids, "Trash"); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.app.db.Delete("mailfolders", box+"/"+name); err != nil {
+		return err
+	}
+	delete(s.dirs, box+"/"+name)
+	return nil
+}
+
+func (s *mailStore) renameFolder(box, from, to string) error {
+	if systemFolder(from) {
+		return errors.New("Эту папку переименовать нельзя.")
+	}
+	items, _, _, ok := s.folder(box, from)
+	if !ok {
+		return errors.New("Такой папки нет.")
+	}
+	if err := s.createFolder(box, to); err != nil {
+		return err
+	}
+	var ids []string
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	if len(ids) > 0 {
+		if _, err := s.move(box, ids, strings.Trim(strings.TrimSpace(to), "/")); err != nil {
+			return err
+		}
+	}
+	return s.deleteFolder(box, from)
+}
+
+// emptyOldTrash удаляет из корзины и спама то, что лежит дольше age.
+func (s *mailStore) emptyOldTrash(age time.Duration) {
+	old := map[string][]string{}
+	s.mu.RLock()
+	for _, it := range s.byID {
+		since := it.Moved
+		if since.IsZero() {
+			since = it.Received
+		}
+		if (it.Folder == "Trash" || it.Folder == "Junk") && time.Since(since) > age {
+			old[it.Box] = append(old[it.Box], it.ID)
+		}
+	}
+	s.mu.RUnlock()
+	for box, ids := range old {
+		if err := s.remove(box, ids); err != nil {
+			s.app.lg.Errorf("почта: уборка корзины %s: %v", box, err)
+		}
+	}
+}
+
+func (s *mailStore) subscribe(box string) chan struct{} {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.subs[ch] = box
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *mailStore) unsubscribe(ch chan struct{}) {
+	s.mu.Lock()
+	delete(s.subs, ch)
+	s.mu.Unlock()
+}
+
+func (s *mailStore) notify(box string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for ch, b := range s.subs {
+		if b == box {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// allowSend ограничивает рассылку, если пароль ящика украли.
+func (s *mailStore) allowSend(box string, n int) bool {
+	hour := time.Now().Unix() / 3600
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.sent[box]
+	if c.hour != hour {
+		c = hourCount{hour: hour}
+	}
+	if c.n+n > mailPerHour {
+		return false
+	}
+	c.n += n
+	s.sent[box] = c
+	return true
+}
+
+// deliver кладёт пришедшее письмо в ящик и, если нужно, пересылает дальше.
+func (s *mailStore) deliver(b *mailBox, from string, raw []byte, junk bool, note string) error {
+	addr := s.address(b)
+	mark := "Delivered-To: " + addr + "\r\n"
+	loop := false // письмо уже проходило через этот ящик
+	fields, _ := splitHeaders(raw)
+	for _, f := range fields {
+		loop = loop || strings.EqualFold(strings.TrimSpace(f), strings.TrimSpace(mark))
+	}
+	folder := "INBOX"
+	if junk {
+		folder = "Junk"
+	}
+	full := append([]byte("Return-Path: <"+from+">\r\n"+mark), raw...)
+	if _, err := s.add(b.Local, folder, full, mailItem{Note: note}); err != nil {
+		return err
+	}
+	if b.Forward != "" && !loop && !junk {
+		if err := s.app.sendRaw(b.Local, addr, []string{b.Forward}, append([]byte(mark), raw...)); err != nil {
+			s.app.lg.Errorf("почта: пересылка с %s: %v", addr, err)
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Связь с очередью исходящей почты
+// ---------------------------------------------------------------------------
+
+func (a *siteApp) outboxFile(name string) string {
+	return filepath.Join(a.dir, "mailstore", "outbox", filepath.Base(name))
+}
+
+// crlf приводит переводы строк к виду, которого требует почта.
+func crlf(b []byte) []byte {
+	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+	b = bytes.ReplaceAll(b, []byte("\r"), []byte("\n"))
+	return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n"))
+}
+
+// sendRaw ставит готовое письмо в очередь на отправку.
+func (a *siteApp) sendRaw(box, from string, to []string, raw []byte) error {
+	if !a.mailReady() {
+		return errors.New("Почта на сайте не включена.")
+	}
+	if !a.mbox.allowSend(box, len(to)) {
+		return errors.New("Слишком много писем за час. Продолжите позже.")
+	}
+	name := randomID() + randomID() + ".eml"
+	if err := os.MkdirAll(filepath.Dir(a.outboxFile(name)), 0o700); err != nil {
+		return err
+	}
+	raw = crlf(raw)
+	if err := writeSynced(a.outboxFile(name), raw); err != nil {
+		return err
+	}
+	subject := oneLine(decodeHeader(parseMIMEHead(raw).get("Subject")), 200)
+	_, err := a.srv.mail.Send(context.Background(), outgoingMail{From: from, To: to, Subject: subject, RawFile: name})
+	if err != nil {
+		a.dropRaw(name)
+	}
+	return err
+}
+
+// parseMIMEHead разбирает только заголовок.
+func parseMIMEHead(raw []byte) *mimePart {
+	_, n := splitHeaders(raw)
+	return parseMIME(raw[:n])
+}
+
+// dropRaw удаляет письмо из очереди: оно ушло или больше не нужно.
+func (a *siteApp) dropRaw(name string) {
+	if name != "" {
+		_ = os.Remove(a.outboxFile(name))
+	}
+}
+
+// signRaw подписывает готовое письмо. Чужое письмо, которое мы только
+// пересылаем, своей подписью не заверяем.
+func (m *mailer) signRaw(name string) ([]byte, error) {
+	raw, err := os.ReadFile(m.srv.app.outboxFile(name))
+	if err != nil {
+		return nil, err
+	}
+	fields, n := splitHeaders(raw)
+	var hdrs []mailHeader
+	own := false
+	for _, f := range fields {
+		k, v, ok := strings.Cut(f, ":")
+		if !ok {
+			continue
+		}
+		h := mailHeader{Name: strings.TrimSpace(k), Value: strings.TrimRight(v, "\r\n")}
+		hdrs = append(hdrs, h)
+		if strings.EqualFold(h.Name, "From") {
+			for _, a := range mailAddrs(unfold.Replace(v)) {
+				own = strings.EqualFold(domainOf(a[1]), m.config().DKIMDomain)
+			}
+		}
+	}
+	var out bytes.Buffer
+	if own {
+		sigs, err := m.dkimSignatures(hdrs, raw[n:])
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range sigs {
+			out.WriteString(s + "\r\n")
+		}
+	}
+	out.Write(raw)
+	return out.Bytes(), nil
+}
+
+// deliverLocal раскладывает письмо по своим ящикам и возвращает тех, кому его
+// надо отправить по сети.
+func (a *siteApp) deliverLocal(from string, to []string, data []byte) ([]string, error) {
+	var rest []string
+	for i, addr := range to {
+		if !a.mbox.ours(domainOf(addr)) {
+			rest = append(rest, addr)
+			continue
+		}
+		b := a.mbox.resolve(addr)
+		if b == nil {
+			a.mailNotice(from, "Не доставлено: ящика "+addr+" нет",
+				fmt.Sprintf("Письмо для %s не доставлено: такого ящика на сайте нет.\n", addr))
+			continue
+		}
+		if err := a.mbox.deliver(b, from, data, false, ""); err != nil {
+			return append(rest, to[i:]...), err
+		}
+	}
+	return rest, nil
+}
+
+// bounce сообщает отправителю, что письмо так и не дошло.
+func (a *siteApp) bounce(msg *outgoingMail, cause error) {
+	a.mailNotice(addrOnly(msg.From), "Не доставлено: "+oneLine(msg.Subject, 150), fmt.Sprintf(
+		"Письмо «%s» не удалось доставить.\n\nПолучатели: %s\nПопыток: %d\nОтвет: %v\n\nПроверьте адрес. Если он верный, попробуйте позже.\n",
+		msg.Subject, strings.Join(msg.To, ", "), msg.Attempts, cause))
+}
+
+// mailNotice кладёт служебное письмо в свой ящик. Наружу такие не уходят.
+func (a *siteApp) mailNotice(to, subject, text string) {
+	b := a.mbox.resolve(to)
+	if b == nil {
+		return
+	}
+	raw := buildMail(mailDraft{From: "postmaster@" + a.settings().Domain, FromName: "Почта сайта", To: []string{a.mbox.address(b)}, Subject: subject, Text: text})
+	if _, err := a.mbox.add(b.Local, "INBOX", raw, mailItem{}); err != nil {
+		a.lg.Errorf("почта: уведомление для %s: %v", b.Local, err)
+	}
+}
+
+// ============================================================================
+// ПОЧТА: приём писем и отправка с телефона (SMTP)
+//
+// Порт 25 принимает письма только для своих ящиков. Порты 465 и 587 — для
+// владельцев ящиков: без шифрования и пароля они ничего не принимают.
+// ============================================================================
+
+type mailPort struct {
+	Title    string
+	Std, Alt int // обычный порт и запасной, если обычный занят или запрещён
+	IMAP     bool
+	Submit   bool
+	TLS      bool
+	Port     int    // что открылось; 0 — ничего
+	Err      string // почему не открылся обычный
+}
+
+type mailServer struct {
+	app   *siteApp
+	mu    sync.Mutex
+	on    bool
+	ports []mailPort
+	lns   []net.Listener
+	conns map[net.Conn]bool
+	perIP map[netip.Prefix]int
+	wg    sync.WaitGroup
+}
+
+func newMailServer(a *siteApp) *mailServer {
+	return &mailServer{app: a, conns: map[net.Conn]bool{}, perIP: map[netip.Prefix]int{}, ports: []mailPort{
+		{Title: "Приём писем", Std: 25, Alt: 2525},
+		{Title: "Отправка с телефона (SSL)", Std: 465, Alt: 2465, Submit: true, TLS: true},
+		{Title: "Отправка с телефона (STARTTLS)", Std: 587, Alt: 2587, Submit: true},
+		{Title: "Чтение на телефоне (IMAP, SSL)", Std: 993, Alt: 2993, IMAP: true, TLS: true},
+		{Title: "Чтение на телефоне (IMAP, STARTTLS)", Std: 143, Alt: 2143, IMAP: true},
+	}}
+}
+
+func (s *mailServer) status() []mailPort {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ports)
+}
+
+// apply включает или выключает почтовые порты по настройкам сайта.
+func (s *mailServer) apply() {
+	set := s.app.settings()
+	want := set.Ready && set.MailOn && set.Domain != ""
+	s.mu.Lock()
+	if want == s.on {
+		s.mu.Unlock()
+		return
+	}
+	if !want {
+		s.mu.Unlock()
+		s.stop()
+		return
+	}
+	defer s.mu.Unlock()
+	s.on = true
+	for i := range s.ports {
+		p := &s.ports[i]
+		p.Port, p.Err = 0, ""
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p.Std))
+		if err != nil {
+			switch {
+			case errors.Is(err, os.ErrPermission):
+				p.Err = "система открывает этот порт только программам с правами администратора"
+			case errors.Is(err, syscall.EADDRINUSE):
+				p.Err = "порт занят другой программой"
+			default:
+				p.Err = err.Error()
+			}
+			ln, err = net.Listen("tcp", ":"+strconv.Itoa(p.Alt))
+		}
+		if err != nil {
+			s.app.lg.Errorf("почта: %s: %v", p.Title, err)
+			continue
+		}
+		if ad, ok := ln.Addr().(*net.TCPAddr); ok {
+			p.Port = ad.Port
+		}
+		s.app.lg.Infof("почта: %s: порт %d", p.Title, p.Port)
+		s.lns = append(s.lns, ln)
+		go s.accept(ln, *p)
+	}
+}
+
+func (s *mailServer) stop() {
+	s.mu.Lock()
+	s.on = false
+	for _, ln := range s.lns {
+		_ = ln.Close()
+	}
+	s.lns = nil
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	for i := range s.ports {
+		s.ports[i].Port, s.ports[i].Err = 0, ""
+	}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (s *mailServer) accept(ln net.Listener, p mailPort) {
+	for {
+		c, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		ip := peerIPFromRemoteAddr(c.RemoteAddr().String())
+		if !s.enter(c, ip) {
+			_ = c.Close()
+			continue
+		}
+		go func() {
+			defer s.leave(c, ip)
+			defer func() {
+				if x := recover(); x != nil { // чужое кривое письмо не должно уронить сайт
+					s.app.lg.Errorf("почта: сбой на порту %d: %v\n%s", p.Port, x, debug.Stack())
+				}
+			}()
+			s.handle(c, ip, p)
+		}()
+	}
+}
+
+func (s *mailServer) enter(c net.Conn, ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	k := rateLimitKey(ip)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.on || len(s.conns) >= 500 || s.perIP[k] >= 50 {
+		return false
+	}
+	s.conns[c] = true
+	s.perIP[k]++
+	s.wg.Add(1)
+	return true
+}
+
+func (s *mailServer) leave(c net.Conn, ip netip.Addr) {
+	_ = c.Close()
+	k := rateLimitKey(ip)
+	s.mu.Lock()
+	delete(s.conns, c)
+	if s.perIP[k]--; s.perIP[k] <= 0 {
+		delete(s.perIP, k)
+	}
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// tlsConfig: имя в запросе у почтовых программ бывает любым или пустым,
+// поэтому по умолчанию отдаём сертификат домена сайта.
+func (s *mailServer) tlsConfig() *tls.Config {
+	certs := s.app.srv.certs
+	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if d := s.app.settings().Domain; !strings.EqualFold(h.ServerName, d) && certs.lookup(strings.ToLower(h.ServerName)) == nil {
+			if c := certs.lookup(d); c != nil {
+				return c, nil
+			}
+		}
+		return certs.GetCertificate(h)
+	}}
+}
+
+func (s *mailServer) handle(c net.Conn, ip netip.Addr, p mailPort) {
+	_ = c.SetDeadline(time.Now().Add(time.Minute))
+	if p.TLS {
+		tc := tls.Server(c, s.tlsConfig())
+		if tc.Handshake() != nil {
+			return
+		}
+		c = tc
+	}
+	if p.IMAP {
+		newIMAPConn(s, c, ip, p.TLS).serve()
+		return
+	}
+	x := &smtpConn{s: s, c: c, r: bufio.NewReaderSize(c, 16<<10), ip: ip, submit: p.Submit, secure: p.TLS}
+	x.serve()
+}
+
+type smtpConn struct {
+	s      *mailServer
+	c      net.Conn
+	r      *bufio.Reader
+	ip     netip.Addr
+	submit bool
+	secure bool
+	helo   string
+	box    *mailBox // вошедший владелец ящика
+	mail   bool     // MAIL FROM уже был
+	from   string
+	rcpt   []string
+	bad    int
+}
+
+func (x *smtpConn) say(code int, text string) { _, _ = fmt.Fprintf(x.c, "%d %s\r\n", code, text) }
+
+// fail отвечает отказом; после десяти отказов соединение закрывается.
+func (x *smtpConn) fail(code int, text string) {
+	x.bad++
+	x.say(code, text)
+}
+
+func (x *smtpConn) line() (string, error) {
+	b, err := x.r.ReadSlice('\n')
+	return strings.TrimRight(string(b), "\r\n"), err
+}
+
+func (x *smtpConn) serve() {
+	app := x.s.app
+	domain := app.settings().Domain
+	x.say(220, domain+" ESMTP")
+	for x.bad <= 10 {
+		_ = x.c.SetDeadline(time.Now().Add(5 * time.Minute))
+		line, err := x.line()
+		if err != nil {
+			return
+		}
+		verb, arg, _ := strings.Cut(line, " ")
+		switch strings.ToUpper(verb) {
+		case "HELO", "EHLO":
+			if arg = oneLine(arg, 200); arg == "" {
+				x.fail(501, "5.5.4 host name required")
+				continue
+			}
+			x.helo, x.mail = arg, false
+			if strings.EqualFold(verb, "HELO") {
+				x.say(250, domain)
+				continue
+			}
+			ext := []string{domain, "PIPELINING", "8BITMIME", "ENHANCEDSTATUSCODES", "SIZE " + strconv.Itoa(mailMaxSize)}
+			if !x.secure {
+				ext = append(ext, "STARTTLS")
+			} else if x.submit {
+				ext = append(ext, "AUTH PLAIN LOGIN")
+			}
+			var b strings.Builder
+			for i, e := range ext {
+				sep := "-"
+				if i == len(ext)-1 {
+					sep = " "
+				}
+				b.WriteString("250" + sep + e + "\r\n")
+			}
+			_, _ = x.c.Write([]byte(b.String()))
+		case "STARTTLS":
+			if x.secure {
+				x.fail(503, "5.5.1 already encrypted")
+				continue
+			}
+			if x.r.Buffered() > 0 { // команды, подсунутые до шифрования
+				return
+			}
+			x.say(220, "2.0.0 go ahead")
+			tc := tls.Server(x.c, x.s.tlsConfig())
+			if tc.Handshake() != nil {
+				return
+			}
+			x.c, x.r, x.secure, x.helo, x.mail = tc, bufio.NewReaderSize(tc, 16<<10), true, "", false
+		case "AUTH":
+			if !x.auth(arg) {
+				return
+			}
+		case "MAIL":
+			x.cmdMail(arg)
+		case "RCPT":
+			x.cmdRcpt(arg, domain)
+		case "DATA":
+			if !x.mail || len(x.rcpt) == 0 {
+				x.fail(503, "5.5.1 MAIL and RCPT first")
+				continue
+			}
+			if !x.data() {
+				return
+			}
+			x.mail = false
+		case "RSET":
+			x.mail = false
+			x.say(250, "2.0.0 ok")
+		case "NOOP":
+			x.say(250, "2.0.0 ok")
+		case "VRFY":
+			x.say(252, "2.1.5 send the message and see")
+		case "QUIT":
+			x.say(221, "2.0.0 bye")
+			return
+		case "GET", "POST", "HEAD", "OPTIONS": // браузер, которого заманили на почтовый порт
+			return
+		default:
+			x.fail(500, "5.5.2 unknown command")
+		}
+	}
+	x.say(421, "4.7.0 too many errors")
+}
+
+// auth возвращает false, если соединение надо закрыть.
+func (x *smtpConn) auth(arg string) bool {
+	if !x.submit || !x.secure || x.box != nil {
+		x.fail(503, "5.5.1 authentication is not available here")
+		return true
+	}
+	mech, first, _ := strings.Cut(strings.TrimSpace(arg), " ")
+	var readErr error
+	ask := func(prompt, given string) string {
+		if given == "" {
+			x.say(334, base64.StdEncoding.EncodeToString([]byte(prompt)))
+			if given, readErr = x.line(); readErr != nil {
+				return ""
+			}
+		}
+		b, _ := base64.StdEncoding.DecodeString(given)
+		return string(b)
+	}
+	user, pass := "", ""
+	switch strings.ToUpper(mech) {
+	case "PLAIN":
+		if f := strings.Split(ask("", first), "\x00"); len(f) == 3 {
+			user, pass = f[1], f[2]
+		}
+	case "LOGIN":
+		if user = ask("Username:", first); readErr == nil {
+			pass = ask("Password:", "")
+		}
+	default:
+		x.fail(504, "5.5.4 unknown mechanism")
+		return true
+	}
+	if readErr != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	box, err := x.s.app.mbox.login(ctx, x.ip, user, pass)
+	switch {
+	case errors.Is(err, errMailBlocked):
+		x.say(421, "4.7.0 too many wrong passwords, try again in 15 minutes")
+		return false
+	case err != nil:
+		time.Sleep(time.Second)
+		x.fail(535, "5.7.8 wrong address or password")
+		return true
+	}
+	x.box = box
+	x.say(235, "2.7.0 welcome")
+	return true
+}
+
+// smtpPath разбирает «FROM:<адрес> SIZE=…».
+func smtpPath(arg, prefix string) (addr string, params map[string]string, ok bool) {
+	if len(arg) < len(prefix) || !strings.EqualFold(arg[:len(prefix)], prefix) {
+		return "", nil, false
+	}
+	arg = strings.TrimSpace(arg[len(prefix):])
+	end := strings.IndexByte(arg, '>')
+	if !strings.HasPrefix(arg, "<") || end < 0 {
+		return "", nil, false
+	}
+	addr = arg[1:end]
+	if strings.HasPrefix(addr, "@") { // старая запись с маршрутом: <@a,@b:user@c>
+		addr = addr[strings.LastIndexByte(addr, ':')+1:]
+	}
+	params = map[string]string{}
+	for _, f := range strings.Fields(arg[end+1:]) {
+		k, v, _ := strings.Cut(f, "=")
+		params[strings.ToUpper(k)] = v
+	}
+	return addr, params, true
+}
+
+func (x *smtpConn) cmdMail(arg string) {
+	addr, params, ok := smtpPath(arg, "FROM:")
+	size, _ := strconv.ParseInt(params["SIZE"], 10, 64)
+	switch {
+	case x.helo == "":
+		x.fail(503, "5.5.1 say EHLO first")
+	case x.submit && x.box == nil:
+		x.fail(530, "5.7.0 authentication required")
+	case !ok || (addr != "" && addrOnly(addr) == ""):
+		x.fail(501, "5.5.4 syntax: MAIL FROM:<address>")
+	case size > mailMaxSize:
+		x.fail(552, "5.3.4 message is too big")
+	case x.submit && !x.s.app.mbox.owns(x.box, addr):
+		x.fail(553, "5.7.1 this is not your address")
+	default:
+		x.mail, x.from, x.rcpt = true, addr, nil
+		x.say(250, "2.1.0 ok")
+	}
+}
+
+func (x *smtpConn) cmdRcpt(arg, domain string) {
+	addr, _, ok := smtpPath(arg, "TO:")
+	if strings.EqualFold(addr, "postmaster") {
+		addr += "@" + domain
+	}
+	box := x.s.app.mbox
+	switch {
+	case !x.mail:
+		x.fail(503, "5.5.1 MAIL first")
+	case !ok || addrOnly(addr) == "":
+		x.fail(501, "5.5.4 syntax: RCPT TO:<address>")
+	case len(x.rcpt) >= 100:
+		x.say(452, "4.5.3 too many recipients")
+	case !x.submit && !box.ours(domainOf(addr)):
+		x.fail(554, "5.7.1 relay access denied")
+	case !x.submit && box.resolve(addr) == nil:
+		x.fail(550, "5.1.1 no such mailbox")
+	default:
+		x.rcpt = append(x.rcpt, addr)
+		x.say(250, "2.1.5 ok")
+	}
+}
+
+// data принимает письмо. Конец — только точка между полными переводами строк:
+// иначе в одно письмо можно было бы спрятать второе.
+func (x *smtpConn) data() bool {
+	x.say(354, "go ahead")
+	_ = x.c.SetDeadline(time.Now().Add(15 * time.Minute))
+	var b bytes.Buffer
+	whole := true   // предыдущая строка закончилась полным \r\n
+	carry := false  // предыдущий кусок закончился на \r
+	inLine := false // строка длиннее буфера, читаем её продолжение
+	tooBig := false
+	seen := 0
+	for {
+		part, err := x.r.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return false
+		}
+		if seen += len(part); seen > 2*mailMaxSize { // дочитывать без конца незачем
+			x.say(552, "5.3.4 message is too big")
+			return false
+		}
+		if !inLine && whole && len(part) > 0 && part[0] == '.' {
+			if string(part) == ".\r\n" {
+				break
+			}
+			part = part[1:]
+		}
+		if err != nil { // строка не поместилась
+			inLine, carry = true, len(part) > 0 && part[len(part)-1] == '\r'
+		} else {
+			whole = bytes.HasSuffix(part, []byte("\r\n")) || (carry && len(part) == 1)
+			inLine, carry = false, false
+		}
+		if tooBig = tooBig || b.Len()+len(part) > mailMaxSize; !tooBig {
+			b.Write(part)
+		}
+	}
+	if tooBig {
+		x.fail(552, "5.3.4 message is too big")
+		return true
+	}
+	raw := crlf(b.Bytes())
+	code, text := 0, ""
+	if x.submit {
+		code, text = x.send(raw)
+	} else {
+		code, text = x.receive(raw)
+	}
+	x.say(code, text)
+	return true
+}
+
+// receive раскладывает письмо из интернета по ящикам.
+func (x *smtpConn) receive(raw []byte) (int, string) {
+	app := x.s.app
+	fields, _ := splitHeaders(raw)
+	hops := 0
+	for _, f := range fields {
+		if k, _, _ := strings.Cut(f, ":"); strings.EqualFold(strings.TrimSpace(k), "Received") {
+			hops++
+		}
+	}
+	if hops > 50 {
+		return 554, "5.4.6 the message goes in circles"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	v := app.checkMail(ctx, x.ip, x.helo, x.from, raw)
+	proto := "ESMTP"
+	if x.secure {
+		proto = "ESMTPS"
+	}
+	domain := app.settings().Domain
+	head := fmt.Sprintf("Authentication-Results: %s; %s\r\nReceived: from %s ([%s])\r\n\tby %s with %s id %s;\r\n\t%s\r\n",
+		domain, v.Auth, safeToken(x.helo), x.ip, domain, proto, randomID(), time.Now().Format(time.RFC1123Z))
+	full := append([]byte(head), raw...)
+	done := map[string]bool{}
+	for _, addr := range x.rcpt {
+		b := app.mbox.resolve(addr)
+		if b == nil || done[b.Local] {
+			continue
+		}
+		done[b.Local] = true
+		if err := app.mbox.deliver(b, x.from, full, v.Junk, v.Note); err != nil {
+			app.lg.Errorf("почта: письмо для %s не сохранилось: %v", addr, err)
+			return 451, "4.3.0 cannot store the message now, try again later"
+		}
+	}
+	app.lg.Infof("почта: принято от <%s> для %s (%s)", x.from, strings.Join(x.rcpt, ", "), v.Auth)
+	return 250, "2.0.0 accepted"
+}
+
+// safeToken оставляет в чужом имени только то, что бывает в именах серверов.
+func safeToken(s string) string {
+	s = strings.Map(func(c rune) rune {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune(".-_:[]", c) {
+			return c
+		}
+		return -1
+	}, s)
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+// send отправляет письмо владельца ящика.
+func (x *smtpConn) send(raw []byte) (int, string) {
+	app := x.s.app
+	raw, err := app.finishMail(x.box, raw)
+	if err != nil {
+		return 553, "5.7.1 the From address must be your own"
+	}
+	if err := app.sendRaw(x.box.Local, x.from, x.rcpt, raw); err != nil {
+		app.lg.Errorf("почта: отправка от %s: %v", x.from, err)
+		return 451, "4.3.0 cannot queue the message, try again later"
+	}
+	return 250, "2.0.0 queued"
+}
+
+// finishMail приводит заголовок готового письма в порядок: убирает скрытых
+// получателей, добавляет дату и номер, если программа их не поставила.
+func (a *siteApp) finishMail(b *mailBox, raw []byte) ([]byte, error) {
+	fields, n := splitHeaders(raw)
+	p := parseMIMEHead(raw)
+	authors := 0
+	for _, h := range p.Head {
+		if strings.EqualFold(h.Name, "From") {
+			authors++
+		}
+	}
+	if authors > 1 { // второй From мог бы быть чужим, а подпись стояла бы наша
+		return nil, errors.New("В письме указано два отправителя.")
+	}
+	from := mailAddrs(p.get("From"))
+	for _, f := range from {
+		if !a.mbox.owns(b, f[1]) {
+			return nil, errors.New("Письмо подписано чужим адресом.")
+		}
+	}
+	var out bytes.Buffer
+	if len(from) == 0 {
+		out.WriteString("From: " + a.mbox.address(b) + "\r\n")
+	}
+	if p.get("Date") == "" {
+		out.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
+	}
+	if p.get("Message-Id") == "" {
+		out.WriteString("Message-ID: <" + randomID() + randomID() + "@" + a.settings().Domain + ">\r\n")
+	}
+	for _, f := range fields {
+		k, _, _ := strings.Cut(f, ":")
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "bcc", "return-path", "delivered-to":
+			continue
+		case "from":
+			if len(from) == 0 {
+				continue
+			}
+		}
+		out.WriteString(strings.TrimRight(f, "\r\n") + "\r\n")
+	}
+	out.WriteString("\r\n")
+	out.Write(raw[n:])
+	return out.Bytes(), nil
+}
+
+// ============================================================================
+// ПОЧТА: настоящий ли отправитель
+//
+// SPF (RFC 7208) — разрешил ли домен этому серверу слать почту, DKIM
+// (RFC 6376) — цела ли подпись домена, DMARC (RFC 7489) — что домен просит
+// делать с письмами, которые не прошли ни то, ни другое.
+// ============================================================================
+
+type mailVerdict struct {
+	Junk bool
+	Note string // для владельца ящика
+	Auth string // для заголовка Authentication-Results
+}
+
+func (a *siteApp) checkMail(ctx context.Context, ip netip.Addr, helo, from string, raw []byte) mailVerdict {
+	fields, n := splitHeaders(raw)
+	author := ""
+	for _, f := range fields {
+		if k, v, ok := strings.Cut(f, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "From") {
+			list := mailAddrs(unfold.Replace(v))
+			if author != "" || len(list) != 1 || addrOnly(list[0][1]) == "" {
+				return mailVerdict{Junk: true, Note: "У письма не разобрать, кто отправитель.", Auth: "none"}
+			}
+			author = domainOf(list[0][1])
+		}
+	}
+	if author == "" {
+		return mailVerdict{Junk: true, Note: "В письме не указан отправитель.", Auth: "none"}
+	}
+
+	envelope := domainOf(from)
+	if from == "" {
+		envelope = strings.ToLower(helo)
+	}
+	run := &spfRun{ctx: ctx, ip: ip, sender: from, helo: helo}
+	spf := run.check(envelope, 0)
+
+	sigs := checkDKIM(ctx, fields, raw[n:])
+	dkim, pass := "none", spf == "pass" && sameOrg(envelope, author)
+	for _, s := range sigs {
+		if s.status == "pass" {
+			dkim = "pass"
+			pass = pass || sameOrg(s.domain, author)
+		} else if dkim != "pass" {
+			dkim = s.status
+		}
+	}
+	policy := dmarcPolicy(ctx, author)
+	dmarc := "none"
+	if policy != "" {
+		if dmarc = "fail"; pass {
+			dmarc = "pass"
+		}
+	}
+	v := mailVerdict{Auth: fmt.Sprintf("spf=%s smtp.mailfrom=%s; dkim=%s; dmarc=%s header.from=%s",
+		spf, safeToken(envelope), dkim, dmarc, safeToken(author))}
+	switch {
+	case pass:
+	case a.mbox.ours(author):
+		v.Junk, v.Note = true, "Письмо притворяется отправленным с вашего сайта."
+	case policy == "reject" || policy == "quarantine":
+		v.Junk, v.Note = true, "Отправитель не подтверждён: "+author+" просит не доверять таким письмам."
+	case spf == "fail" && dkim != "pass":
+		v.Junk, v.Note = true, "Отправитель не подтверждён: "+safeToken(envelope)+" не разрешал этому серверу слать почту."
+	case dkim != "pass" && spf != "pass":
+		v.Note = "Подлинность отправителя не проверить: его домен не настроил защиту."
+	}
+	return v
+}
+
+// orgDomain: mail.example.com → example.com, shop.example.co.uk → example.co.uk.
+func orgDomain(d string) string {
+	p := strings.Split(d, ".")
+	n := 2
+	if len(p) >= 3 && len(p[len(p)-1]) == 2 && slices.Contains([]string{"co", "com", "org", "net", "gov", "edu", "ac", "msk", "spb"}, p[len(p)-2]) {
+		n = 3
+	}
+	if len(p) <= n {
+		return d
+	}
+	return strings.Join(p[len(p)-n:], ".")
+}
+
+func sameOrg(a, b string) bool { return a != "" && strings.EqualFold(orgDomain(a), orgDomain(b)) }
+
+func dmarcPolicy(ctx context.Context, domain string) string {
+	if !validSNIHost(domain) {
+		return ""
+	}
+	for i, d := range []string{domain, orgDomain(domain)} {
+		if i == 1 && d == domain {
+			break
+		}
+		txts, err := net.DefaultResolver.LookupTXT(ctx, "_dmarc."+d+".")
+		if err != nil {
+			continue
+		}
+		for _, t := range txts {
+			tags := dkimTags(t)
+			if !strings.EqualFold(tags["v"], "DMARC1") {
+				continue
+			}
+			p := strings.ToLower(tags["p"])
+			if sp := strings.ToLower(tags["sp"]); i == 1 && sp != "" {
+				p = sp
+			}
+			return p
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// SPF
+// ---------------------------------------------------------------------------
+
+type spfRun struct {
+	ctx          context.Context
+	ip           netip.Addr
+	sender, helo string
+	lookups      int
+}
+
+func dnsMissing(err error) bool {
+	var de *net.DNSError
+	return errors.As(err, &de) && de.IsNotFound
+}
+
+func (s *spfRun) check(domain string, depth int) string {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	if depth > 10 {
+		return "permerror"
+	}
+	if !validSNIHost(domain) || !strings.Contains(domain, ".") {
+		return "none"
+	}
+	txts, err := net.DefaultResolver.LookupTXT(s.ctx, domain+".")
+	if err != nil && !dnsMissing(err) {
+		return "temperror"
+	}
+	rec := ""
+	for _, t := range txts {
+		if l := strings.ToLower(t); l == "v=spf1" || strings.HasPrefix(l, "v=spf1 ") {
+			if rec != "" {
+				return "permerror"
+			}
+			rec = l
+		}
+	}
+	if rec == "" {
+		return "none"
+	}
+	redirect := ""
+	for _, term := range strings.Fields(rec)[1:] {
+		if i := strings.IndexAny(term, "=:/"); i > 0 && term[i] == '=' {
+			if term[:i] == "redirect" {
+				redirect = term[i+1:]
+			}
+			continue
+		}
+		result := "pass"
+		switch term[0] {
+		case '+':
+			term = term[1:]
+		case '-':
+			result, term = "fail", term[1:]
+		case '~':
+			result, term = "softfail", term[1:]
+		case '?':
+			result, term = "neutral", term[1:]
+		}
+		name, arg := term, ""
+		if i := strings.IndexAny(term, ":/"); i >= 0 {
+			name, arg = term[:i], term[i:]
+		}
+		match := false
+		switch name {
+		case "all":
+			match = true
+		case "ip4", "ip6":
+			nets := parseCIDRs([]string{strings.TrimPrefix(arg, ":")})
+			if len(nets) != 1 {
+				return "permerror"
+			}
+			match = ipInAny(s.ip, nets)
+		case "include", "a", "mx", "exists", "ptr":
+			if s.lookups++; s.lookups > 10 {
+				return "permerror"
+			}
+			target, b4, b6, ok := spfTarget(arg)
+			if !ok {
+				return "permerror"
+			}
+			if target = s.expand(target, domain); target == "" {
+				target = domain
+			}
+			switch name {
+			case "include":
+				switch s.check(target, depth+1) {
+				case "pass":
+					match = true
+				case "temperror":
+					return "temperror"
+				case "none", "permerror":
+					return "permerror"
+				}
+			case "a":
+				match = s.hostMatches(target, b4, b6)
+			case "mx":
+				mxs, _ := net.DefaultResolver.LookupMX(s.ctx, target)
+				for _, mx := range mxs[:min(len(mxs), 10)] {
+					match = match || s.hostMatches(strings.TrimSuffix(mx.Host, "."), b4, b6)
+				}
+			case "exists":
+				ips, err := net.DefaultResolver.LookupNetIP(s.ctx, "ip4", target)
+				match = err == nil && len(ips) > 0
+			}
+		default:
+			return "permerror"
+		}
+		if match {
+			return result
+		}
+	}
+	if redirect != "" {
+		if s.lookups++; s.lookups > 10 {
+			return "permerror"
+		}
+		if r := s.check(s.expand(redirect, domain), depth+1); r != "none" {
+			return r
+		}
+		return "permerror"
+	}
+	return "neutral"
+}
+
+// spfTarget: ":домен/24//64" → домен и длины масок.
+func spfTarget(arg string) (target string, b4, b6 int, ok bool) {
+	b4, b6 = 32, 128
+	target, bits := strings.TrimPrefix(arg, ":"), ""
+	if i := strings.IndexByte(target, '/'); i >= 0 && !strings.Contains(target[i:], "}") {
+		target, bits = target[:i], target[i:]
+	}
+	four, six, _ := strings.Cut(bits, "//")
+	num := func(s string, def, hi int) int {
+		if s = strings.TrimPrefix(s, "/"); s == "" {
+			return def
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > hi {
+			return -1
+		}
+		return n
+	}
+	b4, b6 = num(four, 32, 32), num(six, 128, 128)
+	return target, b4, b6, b4 >= 0 && b6 >= 0
+}
+
+func (s *spfRun) hostMatches(host string, b4, b6 int) bool {
+	ips, _ := net.DefaultResolver.LookupNetIP(s.ctx, "ip", host)
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		bits := b4
+		if ip.Is6() {
+			bits = b6
+		}
+		if p, err := ip.Prefix(bits); err == nil && p.Contains(s.ip) {
+			return true
+		}
+	}
+	return false
+}
+
+var spfMacro = regexp.MustCompile(`%\{([slodihvp])([0-9]*)(r?)([-.+,/_=]*)\}|%%|%_|%-`)
+
+// expand подставляет макросы: %{i}, %{d}, %{l} и другие.
+func (s *spfRun) expand(t, domain string) string {
+	if !strings.Contains(t, "%") {
+		return t
+	}
+	return spfMacro.ReplaceAllStringFunc(t, func(m string) string {
+		switch m {
+		case "%%":
+			return "%"
+		case "%_":
+			return " "
+		case "%-":
+			return "%20"
+		}
+		sm := spfMacro.FindStringSubmatch(m)
+		local, _, ok := strings.Cut(s.sender, "@")
+		if !ok || local == "" {
+			local = "postmaster"
+		}
+		sender := domainOf(s.sender)
+		if sender == "" {
+			sender = strings.ToLower(s.helo)
+		}
+		v := ""
+		switch sm[1] {
+		case "s":
+			v = local + "@" + sender
+		case "l":
+			v = local
+		case "o":
+			v = sender
+		case "d":
+			v = domain
+		case "h":
+			v = strings.ToLower(s.helo)
+		case "p":
+			v = "unknown"
+		case "v":
+			if v = "in-addr"; s.ip.Is6() {
+				v = "ip6"
+			}
+		case "i":
+			v = s.ip.String()
+			if s.ip.Is6() {
+				var nib []string
+				for _, c := range fmt.Sprintf("%x", s.ip.As16()) {
+					nib = append(nib, string(c))
+				}
+				v = strings.Join(nib, ".")
+			}
+		}
+		delim := sm[4]
+		if delim == "" {
+			delim = "."
+		}
+		parts := strings.FieldsFunc(v, func(c rune) bool { return strings.ContainsRune(delim, c) })
+		if sm[3] == "r" {
+			slices.Reverse(parts)
+		}
+		if n, err := strconv.Atoi(sm[2]); err == nil && n > 0 && n < len(parts) {
+			parts = parts[len(parts)-n:]
+		}
+		return strings.Join(parts, ".")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// DKIM
+// ---------------------------------------------------------------------------
+
+type dkimResult struct{ domain, status string }
+
+// dkimTags разбирает «a=1; b=2». Пробелы и переносы внутри значений не важны.
+func dkimTags(s string) map[string]string {
+	out := map[string]string{}
+	for f := range strings.SplitSeq(s, ";") {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			out[strings.ToLower(strings.TrimSpace(k))] = strings.Join(strings.Fields(v), "")
+		}
+	}
+	return out
+}
+
+func checkDKIM(ctx context.Context, fields []string, body []byte) []dkimResult {
+	var out []dkimResult
+	for _, f := range fields {
+		k, _, ok := strings.Cut(f, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "DKIM-Signature") && len(out) < 5 {
+			out = append(out, verifyDKIM(ctx, fields, body, f))
+		}
+	}
+	return out
+}
+
+var dkimSigValue = regexp.MustCompile(`(^|;)(\s*[bB]\s*=)[^;]*`)
+
+func verifyDKIM(ctx context.Context, fields []string, body []byte, sig string) dkimResult {
+	name, value, _ := strings.Cut(sig, ":")
+	tags := dkimTags(value)
+	res := dkimResult{domain: strings.ToLower(tags["d"]), status: "fail"}
+	var signed []string
+	for h := range strings.SplitSeq(strings.ToLower(tags["h"]), ":") {
+		signed = append(signed, strings.TrimSpace(h))
+	}
+	b, err := base64.StdEncoding.DecodeString(tags["b"])
+	if err != nil || len(b) == 0 || tags["v"] != "1" || !validSNIHost(res.domain) || !validSNIHost(strings.ToLower(tags["s"])) || !slices.Contains(signed, "from") {
+		res.status = "permerror"
+		return res
+	}
+	if exp, err := strconv.ParseInt(tags["x"], 10, 64); err == nil && time.Now().Unix() > exp {
+		return res
+	}
+	headMode, bodyMode, _ := strings.Cut(strings.ToLower(tags["c"]), "/")
+
+	var canon []byte
+	if bodyMode == "relaxed" {
+		canon = dkimCanonBodyRelaxed(body)
+	} else {
+		canon = append([]byte(strings.TrimRight(string(body), "\r\n")), '\r', '\n')
+	}
+	if l, ok := tags["l"]; ok && l != strconv.Itoa(len(canon)) {
+		return res // подписана только часть тела: остальное мог дописать кто угодно
+	}
+	sum := sha256.Sum256(canon)
+	if base64.StdEncoding.EncodeToString(sum[:]) != tags["bh"] {
+		return res
+	}
+
+	var h strings.Builder
+	used := map[string]int{}
+	for _, want := range signed {
+		skip := used[want] // одинаковые поля подписаны снизу вверх
+		used[want]++
+		for _, f := range slices.Backward(fields) {
+			k, v, ok := strings.Cut(f, ":")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), want) {
+				continue
+			}
+			if skip > 0 {
+				skip--
+				continue
+			}
+			if headMode == "relaxed" {
+				h.WriteString(dkimCanonHeaderRelaxed(k, v) + "\r\n")
+			} else {
+				h.WriteString(f)
+			}
+			break
+		}
+	}
+	blank := dkimSigValue.ReplaceAllString(value, "${1}${2}")
+	if headMode == "relaxed" {
+		h.WriteString(dkimCanonHeaderRelaxed(name, blank))
+	} else {
+		h.WriteString(name + ":" + strings.TrimSuffix(blank, "\r\n"))
+	}
+	digest := sha256.Sum256([]byte(h.String()))
+
+	txts, err := net.DefaultResolver.LookupTXT(ctx, tags["s"]+"._domainkey."+res.domain+".")
+	if err != nil {
+		if res.status = "temperror"; dnsMissing(err) {
+			res.status = "permerror"
+		}
+		return res
+	}
+	for _, t := range txts {
+		k := dkimTags(t)
+		der, err := base64.StdEncoding.DecodeString(k["p"])
+		if err != nil || len(der) == 0 || (k["v"] != "" && k["v"] != "DKIM1") {
+			continue
+		}
+		if dkimVerifyKey(strings.ToLower(tags["a"]), der, digest[:], b) {
+			res.status = "pass"
+			return res
+		}
+	}
+	return res
+}
+
+func dkimVerifyKey(alg string, key, digest, sig []byte) bool {
+	switch alg {
+	case "rsa-sha256":
+		pub, err := x509.ParsePKIXPublicKey(key)
+		if err != nil {
+			if pub, err = x509.ParsePKCS1PublicKey(key); err != nil {
+				return false
+			}
+		}
+		k, ok := pub.(*rsa.PublicKey)
+		return ok && k.N.BitLen() >= 1024 && rsa.VerifyPKCS1v15(k, crypto.SHA256, digest, sig) == nil
+	case "ed25519-sha256":
+		return len(key) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(key), digest, sig)
+	}
+	return false
+}
+
+// ============================================================================
+// ПОЧТА: чтение с телефона и из почтовых программ (IMAP4rev1, RFC 3501)
+// ============================================================================
+
+// imapMsg — письмо в открытой папке, как его знает клиент. Его место в списке
+// плюс один — это порядковый номер.
+type imapMsg struct {
+	id    string
+	uid   uint32
+	flags string
+}
+
+type imapConn struct {
+	s      *mailServer
+	st     *mailStore
+	c      net.Conn
+	r      *bufio.Reader
+	w      *bufio.Writer
+	ip     netip.Addr
+	secure bool
+	box    string // ящик после входа
+	dir    string // открытая папка
+	ro     bool
+	view   []imapMsg
+	bad    int
+}
+
+func newIMAPConn(s *mailServer, c net.Conn, ip netip.Addr, secure bool) *imapConn {
+	return &imapConn{s: s, st: s.app.mbox, c: c, ip: ip, secure: secure,
+		r: bufio.NewReaderSize(c, 16<<10), w: bufio.NewWriterSize(c, 32<<10)}
+}
+
+// send пишет одну строку ответа.
+func (x *imapConn) send(format string, args ...any) {
+	_, _ = fmt.Fprintf(x.w, format+"\r\n", args...)
+}
+
+func (x *imapConn) caps() string {
+	if !x.secure {
+		return "IMAP4rev1 LITERAL+ ID STARTTLS LOGINDISABLED"
+	}
+	return "IMAP4rev1 LITERAL+ ID SASL-IR AUTH=PLAIN IDLE NAMESPACE UIDPLUS MOVE UNSELECT SPECIAL-USE CHILDREN"
+}
+
+var errIMAP = errors.New("syntax error")
+
+func (x *imapConn) serve() {
+	x.send("* OK [CAPABILITY %s] ready", x.caps())
+	for x.w.Flush() == nil && x.bad < 20 {
+		wait := 31 * time.Minute
+		if x.box == "" {
+			wait = time.Minute
+		}
+		_ = x.c.SetDeadline(time.Now().Add(wait))
+		line, lits, err := x.read()
+		if err != nil {
+			return
+		}
+		tag, rest, _ := strings.Cut(line, " ")
+		p := &imapParser{s: rest, lits: lits}
+		args, err := p.args(0)
+		if tag == "" || strings.ContainsAny(tag, "\"(){%*+\x00") || err != nil || len(args) == 0 || args[0].kind != 'a' {
+			x.bad++
+			x.send("* BAD syntax error")
+			continue
+		}
+		if !x.run(tag, strings.ToUpper(args[0].text), args[1:]) {
+			_ = x.w.Flush()
+			return
+		}
+	}
+}
+
+func (x *imapConn) readLine() (string, error) {
+	var b []byte
+	for {
+		part, err := x.r.ReadSlice('\n')
+		b = append(b, part...)
+		if err == nil {
+			return strings.ReplaceAll(strings.TrimRight(string(b), "\r\n"), "\x00", ""), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) || len(b) > 256<<10 {
+			return "", errors.Join(err, errIMAP)
+		}
+	}
+}
+
+// read читает команду. Куски вида {123} (литералы) заменяются в строке на
+// "\x00номер\x00", а сами возвращаются отдельно.
+func (x *imapConn) read() (string, [][]byte, error) {
+	var b strings.Builder
+	var lits [][]byte
+	total := 0
+	for {
+		line, err := x.readLine()
+		if err != nil {
+			return "", nil, err
+		}
+		at := strings.LastIndexByte(line, '{')
+		if at < 0 || !strings.HasSuffix(line, "}") {
+			b.WriteString(line)
+			return b.String(), lits, nil
+		}
+		size, plus := strings.CutSuffix(line[at+1:len(line)-1], "+")
+		n, err := strconv.Atoi(size)
+		if err != nil || n < 0 {
+			b.WriteString(line)
+			return b.String(), lits, nil
+		}
+		limit := mailMaxSize
+		if x.box == "" {
+			limit = 4096
+		}
+		if total += n; total > limit || len(lits) >= 50 {
+			x.send("* BYE the message is too big")
+			_ = x.w.Flush()
+			return "", nil, errIMAP
+		}
+		if !plus {
+			x.send("+ go ahead")
+			if err := x.w.Flush(); err != nil {
+				return "", nil, err
+			}
+		}
+		_ = x.c.SetDeadline(time.Now().Add(15 * time.Minute))
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(x.r, buf); err != nil {
+			return "", nil, err
+		}
+		b.WriteString(line[:at] + "\x00" + strconv.Itoa(len(lits)) + "\x00")
+		lits = append(lits, buf)
+	}
+}
+
+type imapArg struct {
+	kind byte // 'a' слово, 's' строка, 'l' список в скобках
+	text string
+	list []imapArg
+}
+
+type imapParser struct {
+	s     string
+	i     int
+	lits  [][]byte
+	depth int
+}
+
+func (p *imapParser) args(end byte) ([]imapArg, error) {
+	if p.depth++; p.depth > 50 {
+		return nil, errIMAP
+	}
+	defer func() { p.depth-- }()
+	var out []imapArg
+	for {
+		for p.i < len(p.s) && p.s[p.i] == ' ' {
+			p.i++
+		}
+		if p.i >= len(p.s) {
+			if end != 0 {
+				return nil, errIMAP
+			}
+			return out, nil
+		}
+		switch c := p.s[p.i]; c {
+		case ')':
+			if end != ')' {
+				return nil, errIMAP
+			}
+			p.i++
+			return out, nil
+		case '(':
+			p.i++
+			l, err := p.args(')')
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, imapArg{kind: 'l', list: l})
+		case '"':
+			var b strings.Builder
+			closed := false
+			for p.i++; p.i < len(p.s); p.i++ {
+				if p.s[p.i] == '"' {
+					closed = true
+					p.i++
+					break
+				}
+				if p.s[p.i] == '\\' && p.i+1 < len(p.s) {
+					p.i++
+				}
+				b.WriteByte(p.s[p.i])
+			}
+			if !closed {
+				return nil, errIMAP
+			}
+			out = append(out, imapArg{kind: 's', text: b.String()})
+		case 0:
+			stop := strings.IndexByte(p.s[p.i+1:], 0)
+			if stop < 0 {
+				return nil, errIMAP
+			}
+			n, err := strconv.Atoi(p.s[p.i+1 : p.i+1+stop])
+			if err != nil || n >= len(p.lits) {
+				return nil, errIMAP
+			}
+			p.i += stop + 2
+			out = append(out, imapArg{kind: 's', text: string(p.lits[n])})
+		default:
+			start := p.i
+			for p.i < len(p.s) && p.s[p.i] != ' ' && p.s[p.i] != '(' && p.s[p.i] != ')' && p.s[p.i] != 0 {
+				if p.s[p.i] == '[' { // BODY[HEADER.FIELDS (FROM TO)] — одно слово
+					n := strings.IndexByte(p.s[p.i:], ']')
+					if n < 0 {
+						return nil, errIMAP
+					}
+					p.i += n
+				}
+				p.i++
+			}
+			out = append(out, imapArg{kind: 'a', text: p.s[start:p.i]})
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Команды
+// ---------------------------------------------------------------------------
+
+// run выполняет команду; false — соединение надо закрыть.
+func (x *imapConn) run(tag, name string, args []imapArg) bool {
+	ok := func(text string) bool { x.send("%s OK %s", tag, text); return true }
+	no := func(text string) bool { x.send("%s NO %s", tag, text); return true }
+	wrong := func() bool { x.bad++; x.send("%s BAD wrong command or arguments", tag); return true }
+
+	switch name {
+	case "CAPABILITY":
+		x.send("* CAPABILITY %s", x.caps())
+		return ok("done")
+	case "LOGOUT":
+		x.send("* BYE see you")
+		ok("done")
+		return false
+	case "ID":
+		x.send(`* ID ("name" "webhost")`)
+		return ok("done")
+	case "NOOP", "CHECK":
+		x.sync(true)
+		return ok("done")
+	case "STARTTLS":
+		if x.secure {
+			return wrong()
+		}
+		if x.r.Buffered() > 0 { // команды, подсунутые до шифрования
+			return false
+		}
+		ok("begin TLS now")
+		if x.w.Flush() != nil {
+			return false
+		}
+		tc := tls.Server(x.c, x.s.tlsConfig())
+		if tc.Handshake() != nil {
+			return false
+		}
+		x.c, x.secure = tc, true
+		x.r, x.w = bufio.NewReaderSize(tc, 16<<10), bufio.NewWriterSize(tc, 32<<10)
+		return true
+	case "LOGIN":
+		if len(args) != 2 {
+			return wrong()
+		}
+		return x.login(tag, args[0].text, args[1].text)
+	case "AUTHENTICATE":
+		if len(args) == 0 || !strings.EqualFold(args[0].text, "PLAIN") {
+			return no("only PLAIN is supported")
+		}
+		data := ""
+		if len(args) > 1 {
+			data = args[1].text
+		} else {
+			x.send("+ ")
+			if x.w.Flush() != nil {
+				return false
+			}
+			var err error
+			if data, err = x.readLine(); err != nil {
+				return false
+			}
+		}
+		b, _ := base64.StdEncoding.DecodeString(data)
+		f := strings.Split(string(b), "\x00")
+		if len(f) != 3 {
+			return wrong()
+		}
+		return x.login(tag, f[1], f[2])
+	}
+	if x.box == "" {
+		x.bad++
+		return no("log in first")
+	}
+	if x.st.box(x.box) == nil {
+		x.send("* BYE the mailbox was deleted")
+		return false
+	}
+
+	uid := name == "UID"
+	if uid {
+		if len(args) == 0 {
+			return wrong()
+		}
+		name, args = strings.ToUpper(args[0].text), args[1:]
+		if !slices.Contains([]string{"FETCH", "STORE", "COPY", "MOVE", "SEARCH", "EXPUNGE"}, name) {
+			return wrong()
+		}
+	}
+	arg := func(i int) string {
+		if i < len(args) {
+			return args[i].text
+		}
+		return ""
+	}
+	folder := func(i int) string {
+		n := imapDecodeName(arg(i))
+		if strings.EqualFold(n, "INBOX") {
+			return "INBOX"
+		}
+		return n
+	}
+	result := func(err error) bool {
+		if err != nil {
+			return no("[CANNOT] not possible")
+		}
+		return ok("done")
+	}
+
+	switch name {
+	case "NAMESPACE":
+		x.send(`* NAMESPACE (("" "/")) NIL NIL`)
+		return ok("done")
+	case "LIST", "LSUB":
+		return x.list(name, args) && ok("done")
+	case "SUBSCRIBE", "UNSUBSCRIBE":
+		return ok("done")
+	case "CREATE":
+		return result(x.st.createFolder(x.box, folder(0)))
+	case "DELETE":
+		return result(x.st.deleteFolder(x.box, folder(0)))
+	case "RENAME":
+		return result(x.st.renameFolder(x.box, folder(0), folder(1)))
+	case "STATUS":
+		items, valid, next, found := x.st.folder(x.box, folder(0))
+		if !found {
+			return no("[NONEXISTENT] no such folder")
+		}
+		if len(args) < 2 {
+			return wrong()
+		}
+		var out []string
+		for _, a := range args[1].list {
+			n := uint32(0)
+			switch strings.ToUpper(a.text) {
+			case "MESSAGES":
+				n = uint32(len(items))
+			case "UIDNEXT":
+				n = next
+			case "UIDVALIDITY":
+				n = valid
+			case "UNSEEN":
+				n = uint32(x.st.unread(x.box, folder(0)))
+			case "RECENT":
+			default:
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s %d", strings.ToUpper(a.text), n))
+		}
+		x.send("* STATUS %s (%s)", imapQuote(imapEncodeName(folder(0))), strings.Join(out, " "))
+		return ok("done")
+	case "SELECT", "EXAMINE":
+		items, valid, next, found := x.st.folder(x.box, folder(0))
+		x.dir, x.view = "", nil
+		if !found {
+			return no("[NONEXISTENT] no such folder")
+		}
+		x.dir, x.ro = folder(0), name == "EXAMINE"
+		unseen := 0
+		for i, it := range items {
+			x.view = append(x.view, imapMsg{it.ID, it.UID, imapFlags(it)})
+			if unseen == 0 && !it.Seen {
+				unseen = i + 1
+			}
+		}
+		x.send(`* FLAGS (\Answered \Flagged \Deleted \Seen \Draft)`)
+		x.send(`* OK [PERMANENTFLAGS (\Answered \Flagged \Deleted \Seen \Draft)] ok`)
+		x.send("* %d EXISTS", len(items))
+		x.send("* 0 RECENT")
+		if unseen > 0 {
+			x.send("* OK [UNSEEN %d] first unseen", unseen)
+		}
+		x.send("* OK [UIDVALIDITY %d] ok", valid)
+		x.send("* OK [UIDNEXT %d] ok", next)
+		if x.ro {
+			return ok("[READ-ONLY] done")
+		}
+		return ok("[READ-WRITE] done")
+	case "APPEND":
+		if len(args) < 2 {
+			return wrong()
+		}
+		_, valid, _, found := x.st.folder(x.box, folder(0))
+		if !found {
+			return no("[TRYCREATE] no such folder")
+		}
+		var it mailItem
+		for _, a := range args[1 : len(args)-1] {
+			if a.kind == 'l' {
+				imapSetFlags(&it, '+', a.list)
+			} else if t, err := time.Parse("_2-Jan-2006 15:04:05 -0700", a.text); err == nil {
+				it.Received = t
+			}
+		}
+		added, err := x.st.add(x.box, folder(0), crlf([]byte(args[len(args)-1].text)), it)
+		if err != nil {
+			return no("[OVERQUOTA] cannot store the message")
+		}
+		x.sync(true)
+		return ok(fmt.Sprintf("[APPENDUID %d %d] done", valid, added.UID))
+	case "IDLE":
+		return x.idle() && ok("done")
+	}
+
+	if x.dir == "" {
+		return no("open a folder first")
+	}
+	switch name {
+	case "CLOSE", "UNSELECT":
+		if name == "CLOSE" && !x.ro {
+			_ = x.st.remove(x.box, x.deleted(nil))
+		}
+		x.dir, x.view = "", nil
+		return ok("done")
+	case "EXPUNGE":
+		if x.ro {
+			return no("[READ-ONLY] the folder is read-only")
+		}
+		only := map[string]bool(nil)
+		if uid {
+			only = map[string]bool{}
+			for _, i := range x.pick(arg(0), true) {
+				only[x.view[i].id] = true
+			}
+		}
+		if err := x.st.remove(x.box, x.deleted(only)); err != nil {
+			return no("cannot delete")
+		}
+		x.sync(true)
+		return ok("done")
+	case "SEARCH":
+		res, err := x.search(args, uid)
+		if err != nil {
+			return wrong()
+		}
+		x.send("* SEARCH%s", res)
+		x.sync(uid)
+		return ok("done")
+	case "FETCH":
+		if len(args) < 2 {
+			return wrong()
+		}
+		if !x.fetch(x.pick(arg(0), uid), args[1:], uid) {
+			return wrong()
+		}
+		x.sync(uid)
+		return ok("done")
+	case "STORE":
+		if len(args) < 3 {
+			return wrong()
+		}
+		if x.ro {
+			return no("[READ-ONLY] the folder is read-only")
+		}
+		return x.store(x.pick(arg(0), uid), strings.ToUpper(arg(1)), args[2:], uid) && ok("done")
+	case "COPY", "MOVE":
+		if len(args) != 2 {
+			return wrong()
+		}
+		_, valid, _, found := x.st.folder(x.box, folder(1))
+		if !found {
+			return no("[TRYCREATE] no such folder")
+		}
+		if name == "MOVE" && x.ro {
+			return no("[READ-ONLY] the folder is read-only")
+		}
+		var ids []string
+		for _, i := range x.pick(arg(0), uid) {
+			ids = append(ids, x.view[i].id)
+		}
+		do := x.st.copyTo
+		if name == "MOVE" {
+			do = x.st.move
+		}
+		uids, err := do(x.box, ids, folder(1))
+		if err != nil {
+			return no("cannot copy")
+		}
+		code := ""
+		if len(uids) > 0 {
+			var from, to []string
+			for _, u := range slices.Sorted(maps.Keys(uids)) {
+				from, to = append(from, strconv.Itoa(int(u))), append(to, strconv.Itoa(int(uids[u])))
+			}
+			code = fmt.Sprintf("[COPYUID %d %s %s] ", valid, strings.Join(from, ","), strings.Join(to, ","))
+		}
+		if name == "MOVE" && code != "" {
+			x.send("* OK %smoved", code)
+			code = ""
+		}
+		x.sync(true)
+		return ok(code + "done")
+	}
+	return wrong()
+}
+
+func (x *imapConn) login(tag, user, pass string) bool {
+	if !x.secure || x.box != "" {
+		x.bad++
+		x.send("%s NO [PRIVACYREQUIRED] not now", tag)
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	b, err := x.st.login(ctx, x.ip, user, pass)
+	switch {
+	case errors.Is(err, errMailBlocked):
+		x.send("* BYE too many wrong passwords, try again in 15 minutes")
+		return false
+	case err != nil:
+		x.bad += 4
+		time.Sleep(time.Second)
+		x.send("%s NO [AUTHENTICATIONFAILED] wrong address or password", tag)
+		return true
+	}
+	x.box = b.Local
+	x.send("%s OK [CAPABILITY %s] welcome", tag, x.caps())
+	return true
+}
+
+func (x *imapConn) list(kind string, args []imapArg) bool {
+	if len(args) > 0 && args[0].kind == 'l' { // LIST (SPECIAL-USE) "" "*"
+		args = args[1:]
+	}
+	if len(args) < 2 {
+		return true
+	}
+	patterns := []string{args[1].text}
+	if args[1].kind == 'l' {
+		patterns = nil
+		for _, a := range args[1].list {
+			patterns = append(patterns, a.text)
+		}
+	}
+	for _, pat := range patterns {
+		if pat == "" {
+			x.send(`* %s (\Noselect) "/" ""`, kind)
+			continue
+		}
+		pat = imapDecodeName(args[0].text + pat)
+		names := x.st.folders(x.box)
+		for _, n := range names {
+			if !imapMatch(pat, n) {
+				continue
+			}
+			flags := `\HasNoChildren`
+			if slices.ContainsFunc(names, func(o string) bool { return strings.HasPrefix(o, n+"/") }) {
+				flags = `\HasChildren`
+			}
+			switch n {
+			case "Sent", "Drafts", "Junk", "Trash":
+				flags += ` \` + n
+			}
+			x.send(`* %s (%s) "/" %s`, kind, flags, imapQuote(imapEncodeName(n)))
+		}
+	}
+	return true
+}
+
+// imapMatch: * — что угодно, % — что угодно, кроме /.
+func imapMatch(pat, name string) bool {
+	if strings.EqualFold(pat, name) {
+		return true
+	}
+	if pat == "" {
+		return name == ""
+	}
+	if pat[0] == '*' || pat[0] == '%' {
+		for i := 0; i <= len(name); i++ {
+			if imapMatch(pat[1:], name[i:]) {
+				return true
+			}
+			if i < len(name) && pat[0] == '%' && name[i] == '/' {
+				return false
+			}
+		}
+		return false
+	}
+	return name != "" && strings.EqualFold(pat[:1], name[:1]) && imapMatch(pat[1:], name[1:])
+}
+
+// idle держит соединение открытым и сразу сообщает о новых письмах.
+func (x *imapConn) idle() bool {
+	ch := x.st.subscribe(x.box)
+	defer x.st.unsubscribe(ch)
+	x.send("+ idling")
+	x.sync(true)
+	if x.w.Flush() != nil {
+		return false
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := x.readLine()
+		done <- err
+	}()
+	tick := time.NewTicker(4 * time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err == nil
+		case <-ch:
+			x.sync(true)
+		case <-tick.C:
+			x.send("* OK still here")
+		}
+		if x.w.Flush() != nil {
+			return false
+		}
+	}
+}
+
+// sync сообщает клиенту, что изменилось в открытой папке. Об удалённых письмах
+// можно говорить не после каждой команды: номера остальных сдвигаются.
+func (x *imapConn) sync(expunge bool) {
+	if x.dir == "" {
+		return
+	}
+	items, _, _, _ := x.st.folder(x.box, x.dir)
+	now := make(map[uint32]*mailItem, len(items))
+	for _, it := range items {
+		now[it.UID] = it
+	}
+	last := uint32(0)
+	if n := len(x.view); n > 0 {
+		last = x.view[n-1].uid
+	}
+	if expunge {
+		for i := len(x.view) - 1; i >= 0; i-- {
+			if now[x.view[i].uid] == nil {
+				x.send("* %d EXPUNGE", i+1)
+				x.view = slices.Delete(x.view, i, i+1)
+			}
+		}
+	}
+	for i := range x.view {
+		if it := now[x.view[i].uid]; it != nil {
+			if f := imapFlags(it); f != x.view[i].flags {
+				x.view[i].flags = f
+				x.send("* %d FETCH (UID %d FLAGS (%s))", i+1, it.UID, f)
+			}
+		}
+	}
+	added := false
+	for _, it := range items {
+		if it.UID > last {
+			x.view = append(x.view, imapMsg{it.ID, it.UID, imapFlags(it)})
+			added = true
+		}
+	}
+	if added {
+		x.send("* %d EXISTS", len(x.view))
+		x.send("* 0 RECENT")
+	}
+}
+
+// deleted — письма открытой папки с отметкой «удалить».
+func (x *imapConn) deleted(only map[string]bool) []string {
+	var ids []string
+	for _, m := range x.view {
+		if it := x.st.get(x.box, m.id); it != nil && it.UID == m.uid && it.Deleted && (only == nil || only[m.id]) {
+			ids = append(ids, m.id)
+		}
+	}
+	return ids
+}
+
+// imapSet разбирает «1:5,7,*» и говорит, входит ли номер.
+func imapSet(set string, last uint32) (func(uint32) bool, bool) {
+	var ranges [][2]uint32
+	num := func(s string) (uint32, bool) {
+		if s == "*" {
+			return last, true
+		}
+		n, err := strconv.ParseUint(s, 10, 32)
+		return uint32(n), err == nil && n > 0
+	}
+	for part := range strings.SplitSeq(set, ",") {
+		a, b, two := strings.Cut(part, ":")
+		lo, ok := num(a)
+		hi := lo
+		if two && ok {
+			hi, ok = num(b)
+		}
+		if !ok || len(ranges) > 10_000 {
+			return nil, false
+		}
+		ranges = append(ranges, [2]uint32{min(lo, hi), max(lo, hi)})
+	}
+	return func(n uint32) bool {
+		return slices.ContainsFunc(ranges, func(r [2]uint32) bool { return n >= r[0] && n <= r[1] })
+	}, true
+}
+
+// pick — места писем из набора в списке view.
+func (x *imapConn) pick(set string, uid bool) []int {
+	if len(x.view) == 0 {
+		return nil
+	}
+	last := uint32(len(x.view))
+	if uid {
+		last = x.view[len(x.view)-1].uid
+	}
+	in, ok := imapSet(set, last)
+	if !ok {
+		return nil
+	}
+	var out []int
+	for i, m := range x.view {
+		n := uint32(i + 1)
+		if uid {
+			n = m.uid
+		}
+		if in(n) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func imapFlags(it *mailItem) string {
+	var f []string
+	for _, x := range []struct {
+		on   bool
+		name string
+	}{{it.Answered, `\Answered`}, {it.Flagged, `\Flagged`}, {it.Deleted, `\Deleted`}, {it.Seen, `\Seen`}, {it.Draft, `\Draft`}} {
+		if x.on {
+			f = append(f, x.name)
+		}
+	}
+	return strings.Join(f, " ")
+}
+
+// imapSetFlags: '+' добавить, '-' снять, иначе заменить.
+func imapSetFlags(it *mailItem, mode byte, flags []imapArg) {
+	if mode != '+' && mode != '-' {
+		it.Answered, it.Flagged, it.Deleted, it.Seen, it.Draft = false, false, false, false, false
+	}
+	on := mode != '-'
+	for _, f := range flags {
+		switch strings.ToLower(f.text) {
+		case `\answered`:
+			it.Answered = on
+		case `\flagged`:
+			it.Flagged = on
+		case `\deleted`:
+			it.Deleted = on
+		case `\seen`:
+			it.Seen = on
+		case `\draft`:
+			it.Draft = on
+		}
+	}
+}
+
+func (x *imapConn) store(idx []int, mode string, rest []imapArg, uid bool) bool {
+	mode, silent := strings.CutSuffix(mode, ".SILENT")
+	flags := rest
+	if rest[0].kind == 'l' {
+		flags = rest[0].list
+	}
+	var ids []string
+	for _, i := range idx {
+		ids = append(ids, x.view[i].id)
+	}
+	if err := x.st.update(x.box, ids, func(it *mailItem) { imapSetFlags(it, mode[0], flags) }); err != nil {
+		x.s.app.lg.Errorf("почта: отметки: %v", err)
+	}
+	for _, i := range idx {
+		it := x.st.get(x.box, x.view[i].id)
+		if it == nil {
+			continue
+		}
+		f := imapFlags(it)
+		x.view[i].flags = f
+		switch {
+		case silent:
+		case uid:
+			x.send("* %d FETCH (UID %d FLAGS (%s))", i+1, it.UID, f)
+		default:
+			x.send("* %d FETCH (FLAGS (%s))", i+1, f)
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// SEARCH
+// ---------------------------------------------------------------------------
+
+type imapTest func(i int, it *mailItem) bool
+
+func (x *imapConn) search(args []imapArg, uid bool) (string, error) {
+	if len(args) >= 2 && strings.EqualFold(args[0].text, "CHARSET") {
+		args = args[2:]
+	}
+	test, err := x.searchAll(args)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, m := range x.view {
+		if it := x.st.get(x.box, m.id); it != nil && it.UID == m.uid && test(i, it) {
+			n := i + 1
+			if uid {
+				n = int(m.uid)
+			}
+			b.WriteString(" " + strconv.Itoa(n))
+		}
+	}
+	return b.String(), nil
+}
+
+func (x *imapConn) searchAll(args []imapArg) (imapTest, error) {
+	var tests []imapTest
+	for len(args) > 0 {
+		t, rest, err := x.searchOne(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		tests, args = append(tests, t), rest
+	}
+	return func(i int, it *mailItem) bool {
+		for _, t := range tests {
+			if !t(i, it) {
+				return false
+			}
+		}
+		return true
+	}, nil
+}
+
+func (x *imapConn) searchOne(args []imapArg, depth int) (imapTest, []imapArg, error) {
+	if len(args) == 0 || depth > 100 {
+		return nil, nil, errIMAP
+	}
+	a, rest := args[0], args[1:]
+	if a.kind == 'l' {
+		t, err := x.searchAll(a.list)
+		return t, rest, err
+	}
+	flag := func(fn func(*mailItem) bool) (imapTest, []imapArg, error) {
+		return func(_ int, it *mailItem) bool { return fn(it) }, rest, nil
+	}
+	key := strings.ToUpper(a.text)
+	switch key {
+	case "ALL", "OLD":
+		return flag(func(*mailItem) bool { return true })
+	case "NEW", "RECENT":
+		return flag(func(*mailItem) bool { return false })
+	case "ANSWERED":
+		return flag(func(it *mailItem) bool { return it.Answered })
+	case "UNANSWERED":
+		return flag(func(it *mailItem) bool { return !it.Answered })
+	case "DELETED":
+		return flag(func(it *mailItem) bool { return it.Deleted })
+	case "UNDELETED":
+		return flag(func(it *mailItem) bool { return !it.Deleted })
+	case "DRAFT":
+		return flag(func(it *mailItem) bool { return it.Draft })
+	case "UNDRAFT":
+		return flag(func(it *mailItem) bool { return !it.Draft })
+	case "FLAGGED":
+		return flag(func(it *mailItem) bool { return it.Flagged })
+	case "UNFLAGGED":
+		return flag(func(it *mailItem) bool { return !it.Flagged })
+	case "SEEN":
+		return flag(func(it *mailItem) bool { return it.Seen })
+	case "UNSEEN":
+		return flag(func(it *mailItem) bool { return !it.Seen })
+	case "NOT":
+		t, rest, err := x.searchOne(rest, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		return func(i int, it *mailItem) bool { return !t(i, it) }, rest, nil
+	case "OR":
+		t1, rest, err := x.searchOne(rest, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		t2, rest, err := x.searchOne(rest, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		return func(i int, it *mailItem) bool { return t1(i, it) || t2(i, it) }, rest, nil
+	}
+	if key != "" && (key[0] >= '0' && key[0] <= '9' || key[0] == '*') { // набор порядковых номеров
+		in, ok := imapSet(key, uint32(len(x.view)))
+		if !ok {
+			return nil, nil, errIMAP
+		}
+		return func(i int, _ *mailItem) bool { return in(uint32(i + 1)) }, rest, nil
+	}
+
+	// Дальше — условия со значением.
+	if len(rest) == 0 {
+		return nil, nil, errIMAP
+	}
+	val := rest[0].text
+	rest = rest[1:]
+	low := strings.ToLower(val)
+	has := func(s string) bool { return strings.Contains(strings.ToLower(s), low) }
+	head := func(it *mailItem, name string) string {
+		raw, err := x.st.raw(it)
+		if err != nil {
+			return ""
+		}
+		var all []string
+		for _, h := range parseMIMEHead(raw).Head {
+			if name == "" || strings.EqualFold(h.Name, name) {
+				all = append(all, decodeHeader(h.Value))
+			}
+		}
+		return strings.Join(all, "\n")
+	}
+	switch key {
+	case "KEYWORD":
+		return flag(func(*mailItem) bool { return false })
+	case "UNKEYWORD":
+		return flag(func(*mailItem) bool { return true })
+	case "UID":
+		last := uint32(0)
+		if n := len(x.view); n > 0 {
+			last = x.view[n-1].uid
+		}
+		in, ok := imapSet(val, last)
+		if !ok {
+			return nil, nil, errIMAP
+		}
+		return flag(func(it *mailItem) bool { return in(it.UID) })
+	case "FROM":
+		return flag(func(it *mailItem) bool { return has(it.From) })
+	case "SUBJECT":
+		return flag(func(it *mailItem) bool { return has(it.Subject) })
+	case "TO", "CC", "BCC":
+		return flag(func(it *mailItem) bool { return has(head(it, key)) })
+	case "HEADER":
+		if len(rest) == 0 {
+			return nil, nil, errIMAP
+		}
+		low = strings.ToLower(rest[0].text)
+		rest = rest[1:]
+		return flag(func(it *mailItem) bool { h := head(it, val); return h != "" && has(h) })
+	case "BODY", "TEXT":
+		return flag(func(it *mailItem) bool {
+			if key == "TEXT" && (has(it.Subject) || has(it.From) || has(head(it, ""))) {
+				return true
+			}
+			raw, err := x.st.raw(it)
+			if err != nil {
+				return false
+			}
+			v := parseMIME(raw).view()
+			return has(v.Text) || has(plainText(v.HTML, 0))
+		})
+	case "LARGER", "SMALLER":
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			return nil, nil, errIMAP
+		}
+		return flag(func(it *mailItem) bool { return key == "LARGER" && it.Size > n || key == "SMALLER" && it.Size < n })
+	case "BEFORE", "ON", "SINCE", "SENTBEFORE", "SENTON", "SENTSINCE":
+		day, err := time.Parse("2-Jan-2006", val)
+		if err != nil {
+			return nil, nil, errIMAP
+		}
+		kind, sent := strings.CutPrefix(key, "SENT")
+		return flag(func(it *mailItem) bool {
+			t := it.Received
+			if sent {
+				t = it.Date
+			}
+			y, m, d := t.Date()
+			c := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Compare(day)
+			return kind == "BEFORE" && c < 0 || kind == "ON" && c == 0 || kind == "SINCE" && c >= 0
+		})
+	}
+	return nil, nil, errIMAP
+}
+
+// ---------------------------------------------------------------------------
+// FETCH
+// ---------------------------------------------------------------------------
+
+func (x *imapConn) fetch(idx []int, want []imapArg, uid bool) bool {
+	if want[0].kind == 'l' {
+		want = want[0].list
+	}
+	var items []string
+	for _, w := range want {
+		switch u := strings.ToUpper(w.text); u {
+		case "ALL":
+			items = append(items, "FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE")
+		case "FAST":
+			items = append(items, "FLAGS", "INTERNALDATE", "RFC822.SIZE")
+		case "FULL":
+			items = append(items, "FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE", "BODY")
+		default:
+			items = append(items, u)
+		}
+	}
+	if uid && !slices.Contains(items, "UID") {
+		items = append([]string{"UID"}, items...)
+	}
+	mark := false // чтение тела без PEEK отмечает письмо прочитанным
+	for _, u := range items {
+		mark = mark || strings.HasPrefix(u, "BODY[") || u == "RFC822" || u == "RFC822.TEXT"
+	}
+	for _, i := range idx {
+		m := &x.view[i]
+		it := x.st.get(x.box, m.id)
+		if it == nil || it.UID != m.uid {
+			continue // письмо уже удалили или перенесли, скоро клиент узнает об этом
+		}
+		list := items
+		if mark && !it.Seen && !x.ro {
+			if x.st.update(x.box, []string{it.ID}, func(it *mailItem) { it.Seen = true }) == nil {
+				if it = x.st.get(x.box, m.id); it == nil {
+					continue
+				}
+				if m.flags = imapFlags(it); !slices.Contains(list, "FLAGS") {
+					list = append(slices.Clone(list), "FLAGS")
+				}
+			}
+		}
+		var root *mimePart
+		load := func() *mimePart {
+			if root == nil {
+				raw, err := x.st.raw(it)
+				if err != nil {
+					x.s.app.lg.Errorf("почта: письмо %s не читается: %v", it.ID, err)
+				}
+				root = parseMIME(raw)
+			}
+			return root
+		}
+		var b bytes.Buffer
+		for k, u := range list {
+			if k > 0 {
+				b.WriteByte(' ')
+			}
+			switch u {
+			case "UID":
+				fmt.Fprintf(&b, "UID %d", it.UID)
+			case "FLAGS":
+				fmt.Fprintf(&b, "FLAGS (%s)", imapFlags(it))
+			case "INTERNALDATE":
+				fmt.Fprintf(&b, `INTERNALDATE "%s"`, it.Received.Format("_2-Jan-2006 15:04:05 -0700"))
+			case "RFC822.SIZE":
+				fmt.Fprintf(&b, "RFC822.SIZE %d", it.Size)
+			case "ENVELOPE":
+				b.WriteString("ENVELOPE " + imapEnvelope(load()))
+			case "BODYSTRUCTURE":
+				b.WriteString("BODYSTRUCTURE " + imapStructure(load(), true))
+			case "BODY":
+				b.WriteString("BODY " + imapStructure(load(), false))
+			case "RFC822":
+				imapLiteral(&b, "RFC822", load().Raw)
+			case "RFC822.HEADER":
+				imapLiteral(&b, "RFC822.HEADER", load().head())
+			case "RFC822.TEXT":
+				imapLiteral(&b, "RFC822.TEXT", load().body())
+			default:
+				rest, ok := strings.CutPrefix(u, "BODY.PEEK[")
+				if !ok {
+					rest, ok = strings.CutPrefix(u, "BODY[")
+				}
+				spec, tail, closed := strings.Cut(rest, "]")
+				if !ok || !closed {
+					return false
+				}
+				data, found := imapSection(load(), spec)
+				label := "BODY[" + spec + "]"
+				if tail != "" { // <начало.сколько>
+					from, count, _ := strings.Cut(strings.Trim(tail, "<>"), ".")
+					f, err1 := strconv.Atoi(from)
+					n, err2 := strconv.Atoi(count)
+					if err1 != nil || err2 != nil || f < 0 || n < 0 {
+						return false
+					}
+					label += "<" + from + ">"
+					f = min(f, len(data))
+					data = data[f : f+min(n, len(data)-f)]
+				}
+				if !found {
+					b.WriteString(label + " NIL")
+				} else {
+					imapLiteral(&b, label, data)
+				}
+			}
+		}
+		_, _ = fmt.Fprintf(x.w, "* %d FETCH (", i+1)
+		_, _ = x.w.Write(b.Bytes())
+		_, _ = x.w.WriteString(")\r\n")
+		_ = x.c.SetDeadline(time.Now().Add(15 * time.Minute))
+	}
+	return true
+}
+
+func imapLiteral(b *bytes.Buffer, label string, data []byte) {
+	fmt.Fprintf(b, "%s {%d}\r\n", label, len(data))
+	b.Write(data)
+}
+
+// imapSection находит часть письма: "", "1.2", "HEADER", "1.MIME", "TEXT",
+// "HEADER.FIELDS (FROM TO)".
+func imapSection(p *mimePart, spec string) ([]byte, bool) {
+	top := true
+	for spec != "" {
+		num, rest, _ := strings.Cut(spec, ".")
+		n, err := strconv.Atoi(num)
+		if err != nil {
+			break
+		}
+		if !top && p.Type == "message/rfc822" && len(p.Parts) == 1 {
+			p, top = p.Parts[0], true
+		}
+		switch {
+		case p.multipart() && n >= 1 && n <= len(p.Parts):
+			p = p.Parts[n-1]
+		case !p.multipart() && top && n == 1:
+		default:
+			return nil, false
+		}
+		top, spec = false, rest
+	}
+	msg := p
+	if !top && spec != "" && spec != "MIME" {
+		if p.Type != "message/rfc822" || len(p.Parts) != 1 {
+			return nil, false
+		}
+		msg = p.Parts[0]
+	}
+	switch {
+	case spec == "" && top:
+		return p.Raw, true
+	case spec == "":
+		return p.body(), true
+	case spec == "MIME":
+		return p.head(), true
+	case spec == "HEADER":
+		return msg.head(), true
+	case spec == "TEXT":
+		return msg.body(), true
+	case strings.HasPrefix(spec, "HEADER.FIELDS"):
+		kind, names, _ := strings.Cut(spec, "(")
+		except := strings.TrimSpace(kind) == "HEADER.FIELDS.NOT"
+		want := map[string]bool{}
+		for _, n := range strings.Fields(strings.TrimSuffix(names, ")")) {
+			want[strings.Trim(n, `"`)] = true
+		}
+		var b bytes.Buffer
+		fields, _ := splitHeaders(msg.head())
+		for _, f := range fields {
+			k, _, _ := strings.Cut(f, ":")
+			if want[strings.ToUpper(strings.TrimSpace(k))] != except {
+				b.WriteString(f)
+			}
+		}
+		b.WriteString("\r\n")
+		return b.Bytes(), true
+	}
+	return nil, false
+}
+
+// imapQuote — строка ответа; пустая превращается в "".
+func imapQuote(s string) string {
+	plain := len(s) < 900
+	for i := 0; i < len(s); i++ {
+		plain = plain && s[i] >= 0x20 && s[i] < 0x7f
+	}
+	if !plain {
+		return fmt.Sprintf("{%d}\r\n%s", len(s), s)
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+func imapOrNil(s string) string {
+	if s == "" {
+		return "NIL"
+	}
+	return imapQuote(s)
+}
+
+func imapEnvelope(p *mimePart) string {
+	addrs := func(names ...string) string {
+		for _, n := range names {
+			var b strings.Builder
+			for _, a := range mailAddrs(p.get(n)) {
+				local, host := a[1], ""
+				if i := strings.LastIndexByte(local, '@'); i >= 0 {
+					local, host = local[:i], local[i+1:]
+				}
+				b.WriteString("(" + imapOrNil(a[0]) + " NIL " + imapOrNil(local) + " " + imapOrNil(host) + ")")
+			}
+			if b.Len() > 0 {
+				return "(" + b.String() + ")"
+			}
+		}
+		return "NIL"
+	}
+	return "(" + strings.Join([]string{
+		imapOrNil(p.get("Date")), imapOrNil(p.get("Subject")), addrs("From"), addrs("Sender", "From"), addrs("Reply-To", "From"),
+		addrs("To"), addrs("Cc"), addrs("Bcc"), imapOrNil(p.get("In-Reply-To")), imapOrNil(p.get("Message-Id")),
+	}, " ") + ")"
+}
+
+func imapParams(m map[string]string) string {
+	if len(m) == 0 {
+		return "NIL"
+	}
+	var out []string
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		out = append(out, imapQuote(strings.ToUpper(k)), imapQuote(mime.BEncoding.Encode("utf-8", m[k])))
+	}
+	return "(" + strings.Join(out, " ") + ")"
+}
+
+func imapStructure(p *mimePart, ext bool) string {
+	typ, sub, _ := strings.Cut(strings.ToUpper(p.Type), "/")
+	disp := "NIL"
+	if d := p.get("Content-Disposition"); d != "" {
+		kind, rest, _ := strings.Cut(d, ";")
+		_, m := mediaType("x/x;" + rest)
+		disp = "(" + imapQuote(strings.ToUpper(strings.TrimSpace(kind))) + " " + imapParams(m) + ")"
+	}
+	if p.multipart() {
+		var b strings.Builder
+		for _, c := range p.Parts {
+			b.WriteString(imapStructure(c, ext))
+		}
+		s := "(" + b.String() + " " + imapQuote(sub)
+		if ext {
+			s += " " + imapParams(p.Params) + " " + disp + " NIL NIL"
+		}
+		return s + ")"
+	}
+	params := p.Params
+	if typ == "MULTIPART" || sub == "" { // границы потерялись, показываем как текст
+		typ, sub, params = "TEXT", "PLAIN", nil
+	}
+	if typ == "TEXT" && params["charset"] == "" {
+		params = maps.Clone(params)
+		if params == nil {
+			params = map[string]string{}
+		}
+		params["charset"] = "us-ascii"
+	}
+	enc := strings.ToUpper(p.get("Content-Transfer-Encoding"))
+	if enc == "" {
+		enc = "7BIT"
+	}
+	body := p.body()
+	s := fmt.Sprintf("(%s %s %s %s %s %s %d", imapQuote(typ), imapQuote(sub), imapParams(params),
+		imapOrNil(p.get("Content-Id")), imapOrNil(p.get("Content-Description")), imapQuote(enc), len(body))
+	lines := bytes.Count(body, []byte("\n"))
+	if typ == "MESSAGE" && sub == "RFC822" && len(p.Parts) == 1 {
+		s += fmt.Sprintf(" %s %s %d", imapEnvelope(p.Parts[0]), imapStructure(p.Parts[0], ext), lines)
+	} else if typ == "TEXT" {
+		s += fmt.Sprintf(" %d", lines)
+	}
+	if ext {
+		s += " NIL " + disp + " NIL NIL"
+	}
+	return s + ")"
+}
+
+// ---------------------------------------------------------------------------
+// Имена папок не латиницей: UTF-7 в варианте IMAP
+// ---------------------------------------------------------------------------
+
+var imapB64 = base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,").WithPadding(base64.NoPadding)
+
+func imapEncodeName(s string) string {
+	var b strings.Builder
+	var wide []uint16
+	flush := func() {
+		if len(wide) == 0 {
+			return
+		}
+		raw := make([]byte, 0, len(wide)*2)
+		for _, u := range wide {
+			raw = append(raw, byte(u>>8), byte(u))
+		}
+		b.WriteString("&" + imapB64.EncodeToString(raw) + "-")
+		wide = nil
+	}
+	for _, c := range s {
+		if c < 0x20 || c > 0x7e {
+			wide = utf16.AppendRune(wide, c)
+			continue
+		}
+		flush()
+		if b.WriteRune(c); c == '&' {
+			b.WriteByte('-')
+		}
+	}
+	flush()
+	return b.String()
+}
+
+func imapDecodeName(s string) string {
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(s, '&')
+		if i < 0 {
+			break
+		}
+		end := strings.IndexByte(s[i:], '-')
+		if end < 0 {
+			break
+		}
+		b.WriteString(s[:i])
+		if code := s[i+1 : i+end]; code == "" {
+			b.WriteByte('&')
+		} else if raw, err := imapB64.DecodeString(code); err == nil {
+			wide := make([]uint16, 0, len(raw)/2)
+			for k := 0; k+1 < len(raw); k += 2 {
+				wide = append(wide, uint16(raw[k])<<8|uint16(raw[k+1]))
+			}
+			b.WriteString(string(utf16.Decode(wide)))
+		}
+		s = s[i+end+1:]
+	}
+	b.WriteString(s)
+	return b.String()
+}
+
+// ============================================================================
+// ПОЧТА: чтение и отправка в браузере
+// ============================================================================
+
+const mailFilesMax = 24 << 20 // вложения одного письма: в base64 они вырастут на треть
+
+// mailDraft — письмо, которое пишут в браузере или составляет сам сайт.
+type mailDraft struct {
+	From, FromName    string
+	To, Cc, Bcc       []string // готовые к записи адреса; Bcc попадает только в черновик
+	Subject, Text     string
+	InReplyTo, Thread string
+	Files             []draftFile
+}
+
+type draftFile struct {
+	Name, Type string
+	Data       []byte
+}
+
+// mailName — адрес с именем для заголовка письма.
+func mailName(name, addr string) string {
+	if name = oneLine(name, 100); name == "" {
+		return addr
+	}
+	if enc := mime.BEncoding.Encode("utf-8", name); enc != name {
+		name = strings.ReplaceAll(enc, "?= =?", "?=\r\n =?")
+	} else {
+		name = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name) + `"`
+	}
+	return name + " <" + addr + ">"
+}
+
+func buildMail(d mailDraft) []byte {
+	var b bytes.Buffer
+	line := func(k, v string) {
+		if v != "" {
+			b.WriteString(k + ": " + v + "\r\n")
+		}
+	}
+	line("From", mailName(d.FromName, d.From))
+	line("To", strings.Join(d.To, ",\r\n "))
+	line("Cc", strings.Join(d.Cc, ",\r\n "))
+	line("Bcc", strings.Join(d.Bcc, ",\r\n "))
+	line("Subject", strings.ReplaceAll(mime.BEncoding.Encode("utf-8", oneLine(d.Subject, 300)), "?= =?", "?=\r\n =?"))
+	line("Date", time.Now().Format(time.RFC1123Z))
+	line("Message-ID", "<"+randomID()+randomID()+"@"+domainOf(d.From)+">")
+	line("In-Reply-To", d.InReplyTo)
+	line("References", d.Thread)
+	line("MIME-Version", "1.0")
+	text := "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64Lines(string(crlf([]byte(d.Text)))) + "\r\n"
+	if len(d.Files) == 0 {
+		b.WriteString(text)
+		return b.Bytes()
+	}
+	edge := "wh-" + randomID() + randomID()
+	line("Content-Type", `multipart/mixed; boundary="`+edge+`"`)
+	b.WriteString("\r\n--" + edge + "\r\n" + text)
+	for _, f := range d.Files {
+		t, _, err := mime.ParseMediaType(f.Type)
+		if err != nil || !strings.Contains(t, "/") || strings.HasPrefix(t, "multipart/") || strings.HasPrefix(t, "message/") {
+			t = "application/octet-stream"
+		}
+		b.WriteString("--" + edge + "\r\n")
+		line("Content-Type", t)
+		line("Content-Transfer-Encoding", "base64")
+		line("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": oneLine(f.Name, 150)}))
+		b.WriteString("\r\n" + base64Lines(string(f.Data)) + "\r\n")
+	}
+	b.WriteString("--" + edge + "--\r\n")
+	return b.Bytes()
+}
+
+// mailRcpts разбирает поле «Кому»: вид для заголовка и сами адреса.
+func mailRcpts(s string) (shown, addrs []string, err error) {
+	for _, a := range mailAddrs(oneLine(s, 10_000)) {
+		addr := addrOnly(a[1])
+		if addr == "" {
+			return nil, nil, fmt.Errorf("Адрес «%s» записан неправильно.", cutText(a[1], 60))
+		}
+		shown, addrs = append(shown, mailName(a[0], addr)), append(addrs, addr)
+	}
+	return shown, addrs, nil
+}
+
+type mailTab struct {
+	Name, Title string
+	N           int
+	On          bool
+}
+
+type mailPage struct {
+	S       siteSettings
+	Title   string
+	Ver     string
+	Addr    string
+	CSRF    string
+	Ok, Err string
+	Folder  string
+	Tabs    []mailTab
+	D       map[string]any
+}
+
+// mailCtx — один запрос владельца ящика.
+type mailCtx struct {
+	a    *siteApp
+	w    http.ResponseWriter
+	r    *http.Request
+	b    *mailBox
+	sess *siteSession
+}
+
+func (c *mailCtx) page(tpl, title, folder string, d map[string]any) {
+	v := &mailPage{S: c.a.settings(), Title: title, Ver: panelVersion(), Addr: c.a.mbox.address(c.b), CSRF: c.sess.CSRF, Folder: folder, D: d}
+	v.Ok, v.Err = c.a.takeNote(c.w, c.r)
+	if e, _ := d["Err"].(string); e != "" {
+		v.Err = e
+	}
+	for _, f := range c.a.mbox.folders(c.b.Local) {
+		n := 0
+		if f != "Sent" && f != "Trash" && f != "Drafts" {
+			n = c.a.mbox.unread(c.b.Local, f)
+		}
+		v.Tabs = append(v.Tabs, mailTab{Name: f, Title: folderTitle(f), N: n, On: f == folder})
+	}
+	c.a.render(c.w, http.StatusOK, tpl, v)
+}
+
+// done возвращает к списку писем с сообщением.
+func (c *mailCtx) done(folder string, err error, text string) {
+	if err != nil {
+		c.a.note(c.w, false, err.Error())
+	} else if text != "" {
+		c.a.note(c.w, true, text)
+	}
+	http.Redirect(c.w, c.r, "/mail?f="+url.QueryEscape(folder), http.StatusSeeOther)
+}
+
+func (a *siteApp) serveWebmail(w http.ResponseWriter, r *http.Request, p string) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", panelCSP)
+	h.Set("X-Robots-Tag", "noindex")
+	set := a.settings()
+	if !set.MailOn || set.Domain == "" {
+		a.pubMessage(w, r, http.StatusNotFound, "Почта не включена", "Владелец сайта может включить её в панели, в разделе «Почта».")
+		return
+	}
+	post := r.Method == http.MethodPost
+	if !post && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Так не получится", http.StatusMethodNotAllowed)
+		return
+	}
+	if post {
+		if err := a.cross.Check(r); err != nil {
+			http.Error(w, "Запрос пришёл с другого сайта", http.StatusForbidden)
+			return
+		}
+	}
+	sess := a.session(r, cookieMail)
+	c := &mailCtx{a: a, w: w, r: r, sess: sess}
+	if sess != nil {
+		c.b = a.mbox.box(sess.Box)
+	}
+	sub := strings.Trim(strings.TrimPrefix(p, "/mail"), "/")
+	if c.b == nil {
+		v := &mailPage{S: set, Title: "Вход в почту", Ver: panelVersion()}
+		if post && sub == "login" {
+			b, err := a.mbox.login(r.Context(), clientIP(r), r.FormValue("user"), r.FormValue("password"))
+			if err == nil {
+				err = a.startSession(w, r, cookieMail, siteSession{Box: b.Local}, 14*24*time.Hour)
+			}
+			if err == nil {
+				http.Redirect(w, r, "/mail", http.StatusSeeOther)
+				return
+			}
+			v.Err = err.Error()
+		}
+		a.render(w, http.StatusOK, "m-login", v)
+		return
+	}
+	if post && !secureTokenEqual(r.FormValue("csrf"), sess.CSRF) {
+		c.done("INBOX", errors.New("Страница устарела, повторите."), "")
+		return
+	}
+	switch {
+	case sub == "read" && !post:
+		c.read()
+	case sub == "body" && !post:
+		c.body()
+	case sub == "file" && !post:
+		c.file()
+	case sub == "new" && !post:
+		c.compose()
+	case sub == "send" && post:
+		c.send()
+	case sub == "act" && post:
+		c.act()
+	case sub == "folder" && post:
+		c.folder()
+	case sub == "settings":
+		c.settings(post)
+	case sub == "logout" && post:
+		a.endSession(w, r, cookieMail)
+		http.Redirect(w, r, "/mail", http.StatusSeeOther)
+	case sub == "" && !post:
+		c.list()
+	default:
+		http.Redirect(w, r, "/mail", http.StatusSeeOther)
+	}
+}
+
+const mailsPerPage = 50
+
+func (c *mailCtx) list() {
+	folder := c.r.FormValue("f")
+	items, _, _, ok := c.a.mbox.folder(c.b.Local, folder)
+	if !ok {
+		folder = "INBOX"
+		items, _, _, _ = c.a.mbox.folder(c.b.Local, folder)
+	}
+	slices.Reverse(items) // новые сверху
+	q := oneLine(c.r.FormValue("q"), 100)
+	if q != "" {
+		words := strings.Fields(strings.ToLower(q))
+		items = slices.DeleteFunc(items, func(it *mailItem) bool {
+			text := strings.ToLower(it.From + " " + it.To + " " + it.Subject + " " + it.Snippet)
+			return slices.ContainsFunc(words, func(w string) bool { return !strings.Contains(text, w) })
+		})
+	}
+	page, _ := strconv.Atoi(c.r.FormValue("p"))
+	page = min(max(page, 1), len(items)/mailsPerPage+1)
+	from := (page - 1) * mailsPerPage
+	shown := items[from:min(from+mailsPerPage, len(items))]
+	link := func(n int) string {
+		return "/mail?" + url.Values{"f": {folder}, "q": {q}, "p": {strconv.Itoa(n)}}.Encode()
+	}
+	d := map[string]any{"Items": shown, "Q": q, "Out": folder == "Sent" || folder == "Drafts", "Total": len(items),
+		"Own": !systemFolder(folder), "Bin": folder == "Trash" || folder == "Junk", "Newer": "", "Older": ""}
+	if page > 1 {
+		d["Newer"] = link(page - 1)
+	}
+	if from+mailsPerPage < len(items) {
+		d["Older"] = link(page + 1)
+	}
+	c.page("m-list", folderTitle(folder), folder, d)
+}
+
+// load находит письмо из запроса.
+func (c *mailCtx) load(id string) (*mailItem, *mimePart, error) {
+	it := c.a.mbox.get(c.b.Local, id)
+	if it == nil {
+		return nil, nil, errors.New("Такого письма нет.")
+	}
+	raw, err := c.a.mbox.raw(it)
+	if err != nil {
+		c.a.lg.Errorf("почта: письмо %s не читается: %v", it.ID, err)
+		return nil, nil, errors.New("Письмо не читается с диска.")
+	}
+	return it, parseMIME(raw), nil
+}
+
+func (c *mailCtx) read() {
+	it, p, err := c.load(c.r.FormValue("id"))
+	if err != nil {
+		c.done("INBOX", err, "")
+		return
+	}
+	if !it.Seen {
+		_ = c.a.mbox.update(c.b.Local, []string{it.ID}, func(it *mailItem) { it.Seen = true })
+	}
+	v := p.view()
+	title := it.Subject
+	if title == "" {
+		title = "(без темы)"
+	}
+	c.page("m-read", title, it.Folder, map[string]any{
+		"It": it, "Text": linkText(v.Text), "HTML": v.HTML != "", "Files": v.Files,
+		"Pictures": c.r.FormValue("img") == "1", "Cc": showAddrs(p.get("Cc")), "To": showAddrs(p.get("To")),
+		"Remote": remoteImage.MatchString(v.HTML),
+	})
+}
+
+var (
+	remoteImage = regexp.MustCompile(`(?i)<img[^>]+src\s*=\s*["']?\s*https?:`)
+	plainURL    = regexp.MustCompile(`https?://[^\s<>"']+[^\s<>"'.,;:!?)\]]`)
+)
+
+// linkText превращает адреса в тексте письма в ссылки.
+func linkText(s string) template.HTML {
+	var b strings.Builder
+	for {
+		m := plainURL.FindStringIndex(s)
+		if m == nil {
+			break
+		}
+		u := html.EscapeString(s[m[0]:m[1]])
+		b.WriteString(html.EscapeString(s[:m[0]]) + `<a href="` + u + `" target="_blank" rel="noopener noreferrer">` + u + `</a>`)
+		s = s[m[1]:]
+	}
+	b.WriteString(html.EscapeString(s))
+	return template.HTML(b.String())
+}
+
+// body — письмо в HTML внутри отдельного окна без прав: без скриптов, без
+// доступа к сайту и, пока человек не разрешил, без картинок из сети.
+func (c *mailCtx) body() {
+	_, p, err := c.load(c.r.FormValue("id"))
+	if err != nil {
+		http.Error(c.w, err.Error(), http.StatusNotFound)
+		return
+	}
+	v := p.view()
+	text := sanitizeHTML(v.HTML, true)
+	leaves := p.leaves()
+	for _, f := range v.Files {
+		if f.CID != "" && strings.HasPrefix(f.Type, "image/") && f.Type != "image/svg+xml" && f.Size < 5<<20 {
+			data := "data:" + f.Type + ";base64," + base64.StdEncoding.EncodeToString(leaves[f.N].decoded())
+			text = strings.ReplaceAll(text, `src="cid:`+html.EscapeString(f.CID)+`"`, `src="`+data+`"`)
+		}
+	}
+	img := "data:"
+	if c.r.FormValue("img") == "1" {
+		img = "data: https: http:"
+	}
+	h := c.w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src "+img+
+		"; frame-ancestors 'self'; sandbox allow-popups allow-popups-to-escape-sandbox")
+	_, _ = io.WriteString(c.w, `<!doctype html><meta charset="utf-8"><style>body{font:15px/1.5 system-ui,sans-serif;margin:8px;overflow-wrap:anywhere;background:#fff;color:#111}img{max-width:100%;height:auto}</style>`+text)
+}
+
+func (c *mailCtx) file() {
+	_, p, err := c.load(c.r.FormValue("id"))
+	n, nerr := strconv.Atoi(c.r.FormValue("n"))
+	if err != nil || nerr != nil {
+		http.Error(c.w, "Файл не найден", http.StatusNotFound)
+		return
+	}
+	for _, f := range p.view().Files {
+		if f.N != n {
+			continue
+		}
+		part := p.leaves()[n]
+		data := part.decoded()
+		if part.Type == "message/rfc822" {
+			data = part.body()
+		}
+		h := c.w.Header()
+		h.Set("Content-Type", "application/octet-stream") // чужой файл только скачивается
+		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.Name}))
+		h.Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = c.w.Write(data)
+		return
+	}
+	http.Error(c.w, "Файл не найден", http.StatusNotFound)
+}
+
+// compose открывает новое письмо, ответ, пересылку или черновик.
+func (c *mailCtx) compose() {
+	d := map[string]any{"To": oneLine(c.r.FormValue("to"), 500), "Cc": "", "Bcc": "", "Subject": "", "Text": "",
+		"Re": "", "Fw": "", "Draft": "", "Files": []mailFile(nil), "Max": humanBytes(mailFilesMax)}
+	sign := ""
+	if c.b.Sign != "" {
+		sign = "\n\n--\n" + c.b.Sign
+	}
+	d["Text"] = sign
+	title := "Новое письмо"
+	for _, kind := range []string{"re", "all", "fw", "d"} {
+		id := c.r.FormValue(kind)
+		if id == "" {
+			continue
+		}
+		it, p, err := c.load(id)
+		if err != nil {
+			c.done("INBOX", err, "")
+			return
+		}
+		v := p.view()
+		text := v.Text
+		if text == "" {
+			text = htmlToText(v.HTML)
+		}
+		if kind == "d" {
+			title = "Черновик"
+			d["To"], d["Cc"], d["Bcc"] = showAddrs(p.get("To")), showAddrs(p.get("Cc")), showAddrs(p.get("Bcc"))
+			d["Subject"], d["Text"], d["Draft"], d["Files"] = it.Subject, text, it.ID, v.Files
+			break
+		}
+		if kind == "fw" {
+			title = "Переслать"
+			d["Subject"], d["Fw"], d["Files"] = withPrefix("Fwd: ", it.Subject), it.ID, v.Files
+			d["Text"] = fmt.Sprintf("%s\n\n---------- Пересланное письмо ----------\nОт: %s\nКому: %s\nДата: %s\nТема: %s\n\n%s",
+				sign, it.From, it.To, ruDateTime(it.Date), it.Subject, text)
+			break
+		}
+		title = "Ответ"
+		to := p.get("Reply-To")
+		if to == "" {
+			to = p.get("From")
+		}
+		if it.Folder == "Sent" {
+			to = p.get("To")
+		}
+		d["To"], d["Subject"], d["Re"] = showAddrs(to), withPrefix("Re: ", it.Subject), it.ID
+		if kind == "all" {
+			var cc []string
+			for _, a := range append(mailAddrs(p.get("To")), mailAddrs(p.get("Cc"))...) {
+				if !c.a.mbox.owns(c.b, a[1]) && !strings.Contains(strings.ToLower(to), strings.ToLower(a[1])) {
+					cc = append(cc, a[1])
+				}
+			}
+			d["Cc"] = strings.Join(cc, ", ")
+		}
+		d["Text"] = fmt.Sprintf("\n%s\n\n%s, %s:\n> %s", sign, ruDateTime(it.Date), it.From, strings.ReplaceAll(text, "\n", "\n> "))
+		break
+	}
+	c.page("m-new", title, "new", d)
+}
+
+func withPrefix(prefix, s string) string {
+	if strings.HasPrefix(strings.ToLower(s), strings.ToLower(strings.TrimSpace(prefix))) {
+		return s
+	}
+	return prefix + s
+}
+
+var htmlBreaks = regexp.MustCompile(`(?i)<(?:br|/p|/div|/li|/tr|/h[1-6])[^>]*>`)
+
+// htmlToText делает из письма в HTML текст для ответа.
+func htmlToText(s string) string {
+	var out []string
+	for line := range strings.SplitSeq(htmlBreaks.ReplaceAllString(sanitizeHTML(s, true), "\x00"), "\x00") {
+		out = append(out, html.UnescapeString(plainText(line, 0)))
+	}
+	return strings.TrimSpace(cutText(strings.Join(out, "\n"), 50_000))
+}
+
+func (c *mailCtx) send() {
+	get := func(k string) string { return c.r.FormValue(k) }
+	save := get("save") != "" // кнопка «В черновики»
+	dr := mailDraft{From: c.a.mbox.address(c.b), FromName: c.b.Name, Subject: get("subject"), Text: get("text")}
+	var rcpt []string
+	fail := func(err error) { // вернуть человеку всё, что он написал
+		c.page("m-new", "Новое письмо", "new", map[string]any{"To": get("to"), "Cc": get("cc"), "Bcc": get("bcc"),
+			"Subject": get("subject"), "Text": get("text"), "Re": get("re"), "Fw": get("fw"), "Draft": get("draft"),
+			"Files": []mailFile(nil), "Max": humanBytes(mailFilesMax), "Err": err.Error()})
+	}
+	for _, f := range []struct {
+		name string
+		dst  *[]string
+	}{{"to", &dr.To}, {"cc", &dr.Cc}, {"bcc", &dr.Bcc}} {
+		shown, addrs, err := mailRcpts(get(f.name))
+		if err != nil && !save {
+			fail(err)
+			return
+		}
+		*f.dst, rcpt = shown, append(rcpt, addrs...)
+	}
+	if !save && (len(rcpt) == 0 || len(rcpt) > 100) {
+		fail(errors.New("Укажите от одного до ста получателей."))
+		return
+	}
+	// Вложения пересылаемого письма и черновика остаются, если их не убрали.
+	total := 0
+	for _, kind := range []string{"fw", "draft"} {
+		if get(kind) == "" {
+			continue
+		}
+		_, p, err := c.load(get(kind))
+		if err != nil {
+			continue
+		}
+		leaves := p.leaves()
+		for _, f := range p.view().Files {
+			if slices.Contains(c.r.Form["keep"], strconv.Itoa(f.N)) {
+				data := leaves[f.N].decoded()
+				if f.Type == "message/rfc822" {
+					data = leaves[f.N].body()
+				}
+				total += len(data)
+				dr.Files = append(dr.Files, draftFile{Name: f.Name, Type: f.Type, Data: data})
+			}
+		}
+	}
+	if c.r.MultipartForm != nil {
+		for _, fh := range c.r.MultipartForm.File["files"] {
+			if total += int(min(fh.Size, 1<<30)); total > mailFilesMax {
+				break
+			}
+			f, err := fh.Open()
+			if err != nil {
+				fail(err)
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				fail(err)
+				return
+			}
+			dr.Files = append(dr.Files, draftFile{Name: fh.Filename, Type: mime.TypeByExtension(extOf(fh.Filename)), Data: data})
+		}
+	}
+	if total > mailFilesMax {
+		fail(fmt.Errorf("Вложения слишком большие: вместе до %s.", humanBytes(mailFilesMax)))
+		return
+	}
+	if re := c.a.mbox.get(c.b.Local, get("re")); re != nil && re.MsgID != "" {
+		dr.InReplyTo, dr.Thread = "<"+re.MsgID+">", "<"+re.MsgID+">"
+	}
+
+	if save {
+		if _, err := c.a.mbox.add(c.b.Local, "Drafts", buildMail(dr), mailItem{Seen: true, Draft: true}); err != nil {
+			fail(err)
+			return
+		}
+		c.dropDraft()
+		c.done("Drafts", nil, "Черновик сохранён.")
+		return
+	}
+	dr.Bcc = nil
+	raw := buildMail(dr)
+	if err := c.a.sendRaw(c.b.Local, dr.From, rcpt, raw); err != nil {
+		fail(err)
+		return
+	}
+	if _, err := c.a.mbox.add(c.b.Local, "Sent", raw, mailItem{Seen: true}); err != nil {
+		c.a.lg.Errorf("почта: копия отправленного: %v", err)
+	}
+	if id := get("re"); id != "" {
+		_ = c.a.mbox.update(c.b.Local, []string{id}, func(it *mailItem) { it.Answered = true })
+	}
+	c.dropDraft()
+	c.done("INBOX", nil, "Письмо отправлено. Если оно не дойдёт, сюда придёт сообщение.")
+}
+
+func (c *mailCtx) dropDraft() {
+	if it := c.a.mbox.get(c.b.Local, c.r.FormValue("draft")); it != nil && it.Folder == "Drafts" {
+		_ = c.a.mbox.remove(c.b.Local, []string{it.ID})
+	}
+}
+
+func extOf(name string) string {
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		return strings.ToLower(name[i:])
+	}
+	return ""
+}
+
+// act — кнопки над списком писем и внутри письма.
+func (c *mailCtx) act() {
+	box, st := c.b.Local, c.a.mbox
+	folder, do := c.r.FormValue("f"), c.r.FormValue("do")
+	ids := c.r.Form["id"]
+	if do == "empty" && (folder == "Trash" || folder == "Junk") {
+		items, _, _, _ := st.folder(box, folder)
+		ids = nil
+		for _, it := range items {
+			ids = append(ids, it.ID)
+		}
+		c.done(folder, st.remove(box, ids), "Папка очищена.")
+		return
+	}
+	if len(ids) == 0 {
+		c.done(folder, errors.New("Сначала отметьте письма."), "")
+		return
+	}
+	mark := func(fn func(*mailItem)) { c.done(folder, st.update(box, ids, fn), "") }
+	move := func(to, text string) {
+		_, err := st.move(box, ids, to)
+		c.done(folder, err, text)
+	}
+	switch do {
+	case "seen":
+		mark(func(it *mailItem) { it.Seen = true })
+	case "unseen":
+		mark(func(it *mailItem) { it.Seen = false })
+	case "flag":
+		mark(func(it *mailItem) { it.Flagged = !it.Flagged })
+	case "spam":
+		move("Junk", "Перенесено в спам.")
+	case "inbox":
+		move("INBOX", "Перенесено во входящие.")
+	case "delete":
+		if folder == "Trash" || folder == "Junk" {
+			c.done(folder, st.remove(box, ids), "Удалено.")
+			return
+		}
+		move("Trash", "Перенесено в корзину.")
+	case "move":
+		to := c.r.FormValue("to")
+		if _, _, _, ok := st.folder(box, to); !ok {
+			c.done(folder, errors.New("Выберите папку."), "")
+			return
+		}
+		move(to, "Перенесено: "+folderTitle(to)+".")
+	default:
+		c.done(folder, nil, "")
+	}
+}
+
+func (c *mailCtx) folder() {
+	name := strings.TrimSpace(c.r.FormValue("name"))
+	if c.r.FormValue("do") == "delete" {
+		c.done("INBOX", c.a.mbox.deleteFolder(c.b.Local, name), "Папка удалена, её письма в корзине.")
+		return
+	}
+	if err := c.a.mbox.createFolder(c.b.Local, name); err != nil {
+		c.done("INBOX", err, "")
+		return
+	}
+	c.done(strings.Trim(name, "/"), nil, "Папка создана.")
+}
+
+func (c *mailCtx) settings(post bool) {
+	if post {
+		b := *c.b
+		b.Name, b.Sign, b.Forward = c.r.FormValue("name"), c.r.FormValue("sign"), c.r.FormValue("forward")
+		pass := c.r.FormValue("password")
+		var err error
+		if pass != "" {
+			if _, e := c.a.mbox.login(c.r.Context(), clientIP(c.r), b.Local, c.r.FormValue("old")); e != nil {
+				err = errors.New("Старый пароль не подошёл.")
+			}
+		}
+		if err == nil {
+			err = c.a.mbox.saveBox(b, pass)
+		}
+		if err != nil {
+			c.a.note(c.w, false, err.Error())
+		} else {
+			c.a.note(c.w, true, "Сохранено.")
+		}
+		http.Redirect(c.w, c.r, "/mail/settings", http.StatusSeeOther)
+		return
+	}
+	n, size := c.a.mbox.usage(c.b.Local)
+	c.page("m-settings", "Настройки ящика", "settings", map[string]any{
+		"Box": c.b, "Count": n, "Size": humanBytes(size), "Quota": humanBytes(mailQuota), "Ports": c.a.mx.status(),
+	})
+}
+
+// ============================================================================
+// ВНЕШНИЙ ВИД САЙТА
+// ============================================================================
+
+type siteTheme struct{ ID, Title, BG, Card, Text, Muted, Line string }
+
+var siteThemes = []siteTheme{
+	{"light", "Светлая", "#ffffff", "#ffffff", "#1b1f24", "#5d6672", "#e3e6ea"},
+	{"warm", "Тёплая", "#fbf7f0", "#fffdf9", "#2b241c", "#75695b", "#e8dfd1"},
+	{"mint", "Мятная", "#f3f9f7", "#ffffff", "#17302b", "#54716a", "#d5e6e1"},
+	{"night", "Тёмная", "#12151a", "#191d24", "#e8eaed", "#9aa3af", "#2b313b"},
+	{"ink", "Чёрно-белая", "#ffffff", "#f5f5f5", "#000000", "#555555", "#d0d0d0"},
+}
+
+// siteFonts — шрифты, которые уже есть на устройствах: ничего не загружается.
+var siteFonts = map[string]string{
+	"sans":  `system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif`,
+	"serif": `Georgia,"Noto Serif","Times New Roman",serif`,
+	"soft":  `"Trebuchet MS","Segoe UI",Verdana,sans-serif`,
+	"mono":  `ui-monospace,"Cascadia Mono","Segoe UI Mono",Menlo,Consolas,monospace`,
+}
+
+// inkOn — цвет надписи на кнопке: чёрный или белый, что лучше видно.
+func inkOn(hex string) string {
+	if !hexColor.MatchString(hex) {
+		return "#ffffff"
+	}
+	n, _ := strconv.ParseUint(hex[1:], 16, 32)
+	r, g, b := n>>16, n>>8&0xff, n&0xff
+	if r*299+g*587+b*114 > 150_000 {
+		return "#111111"
+	}
+	return "#ffffff"
+}
+
+func siteCSS(set siteSettings) string {
+	t := siteThemes[0]
+	for _, x := range siteThemes {
+		if x.ID == set.Theme {
+			t = x
+		}
+	}
+	font := siteFonts[set.Font]
+	if font == "" {
+		font = siteFonts["sans"]
+	}
+	return ":root{--bg:" + t.BG + ";--card:" + t.Card + ";--text:" + t.Text + ";--muted:" + t.Muted + ";--line:" + t.Line +
+		";--accent:" + set.Accent + ";--ink:" + inkOn(set.Accent) + ";--font:" + font + "}\n" + siteBaseCSS + "\n" + set.CSS
+}
+
+const siteBaseCSS = `*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:17px/1.65 var(--font);overflow-wrap:break-word}
+.wrap{width:100%;max-width:1080px;margin:0 auto;padding-left:20px;padding-right:20px}
+main{flex:1;padding-top:40px;padding-bottom:64px}
+article,.narrow{max-width:760px}
+a{color:var(--accent);text-underline-offset:.15em}
+a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+h1,h2,h3{line-height:1.2;margin:1.6em 0 .5em;text-wrap:balance}
+h1{font-size:clamp(28px,4.5vw,42px);margin-top:0}
+h2{font-size:clamp(22px,3vw,28px)}
+h3{font-size:20px}
+img,video{max-width:100%;height:auto;border-radius:10px}
+audio{width:100%}
+.cover{width:100%;max-height:420px;object-fit:cover;margin-bottom:24px}
+hr{border:0;border-top:1px solid var(--line);margin:32px 0}
+blockquote{margin:24px 0;padding:4px 0 4px 20px;border-left:4px solid var(--accent);color:var(--muted)}
+pre{overflow-x:auto;padding:14px 16px;background:var(--card);border:1px solid var(--line);border-radius:10px;font-size:15px}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+table{border-collapse:collapse;width:100%}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.scroll{overflow-x:auto;margin:20px 0}
+small,.muted{color:var(--muted)}
+.top{background:var(--card);border-bottom:1px solid var(--line)}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 28px;padding-top:14px;padding-bottom:14px}
+.brand{margin-right:auto;font-size:20px;font-weight:700;color:var(--text);text-decoration:none}
+.brand img{display:block;max-height:46px;border-radius:0}
+.bar nav{display:flex;flex-wrap:wrap;gap:4px 20px}
+.bar nav a{padding:4px 0;color:var(--text);text-decoration:none;border-bottom:2px solid transparent}
+.bar nav a:hover,.bar nav a.on{border-color:var(--accent)}
+.btn,button{display:inline-block;padding:11px 20px;border:0;border-radius:9px;background:var(--accent);color:var(--ink);font:inherit;font-weight:600;text-decoration:none;cursor:pointer}
+.btn:hover,button:hover{filter:brightness(1.08)}
+button.link{padding:0;background:none;color:var(--accent);font-weight:400;text-decoration:underline}
+form.f{margin:24px 0;max-width:560px}
+form.f label{display:block;margin:14px 0}
+input,textarea,select{display:block;width:100%;margin-top:5px;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:inherit;font:inherit}
+form.f label.check{display:flex;gap:10px;align-items:baseline}
+.check input{width:auto;margin:0}
+.req{color:#c62828}
+.hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+.ok,.bad,.note{padding:12px 16px;border-radius:9px;border:1px solid var(--line);background:var(--card)}
+.ok{border-color:#2e7d32}
+.bad{border-color:#c62828}
+.cards{display:grid;gap:36px;max-width:760px}
+.cards h2{margin:0 0 6px}
+.cards h2 a{color:var(--text);text-decoration:none}
+.cards h2 a:hover{color:var(--accent)}
+.cards p{margin:8px 0}
+.cards img{width:100%;max-height:320px;object-fit:cover}
+.pager{display:flex;gap:20px;margin-top:40px}
+.find{display:flex;gap:10px;max-width:560px;margin-bottom:32px}
+.find input{margin:0}
+ul.posts{padding-left:20px}
+footer{border-top:1px solid var(--line);color:var(--muted);font-size:15px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:6px 24px;padding-top:22px;padding-bottom:26px;white-space:pre-line}
+footer span{margin-right:auto}
+footer a{color:inherit}`
+
+const siteTemplates = `
+{{define "s-top"}}<!doctype html>
+<html lang="{{.S.Lang}}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}}</title>
+{{if .Desc}}<meta name="description" content="{{.Desc}}">{{end}}
+{{if .NoIndex}}<meta name="robots" content="noindex">{{else}}<link rel="canonical" href="{{.Canonical}}">{{end}}
+<meta property="og:site_name" content="{{.S.Name}}"><meta property="og:title" content="{{.Title}}">
+{{if .Desc}}<meta property="og:description" content="{{.Desc}}">{{end}}{{if .Image}}<meta property="og:image" content="{{.Image}}">{{end}}
+<link rel="icon" href="/_/icon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/rss+xml" title="{{.S.Name}}" href="/feed.xml">
+<link rel="stylesheet" href="/_/site.css?v={{.CSSVer}}">
+{{.Head}}
+</head><body>
+<header class="top"><div class="wrap bar">
+<a class="brand" href="/">{{if .S.Logo}}<img src="{{.S.Logo}}" alt="{{.S.Name}}">{{else}}{{.S.Name}}{{end}}</a>
+<nav>{{range .Menu}}<a href="{{link .URL}}"{{if .On}} class="on"{{end}}>{{.Title}}</a>{{end}}
+{{if .User}}<a href="/account">{{.User.Title}}</a>{{else if .S.Register}}<a href="/login">Войти</a>{{end}}</nav>
+</div></header>
+<main class="wrap">
+{{end}}
+
+{{define "s-bottom"}}</main>
+<footer><div class="wrap"><span>{{if .S.Footer}}{{.S.Footer}}{{else}}© {{.Year}} {{.S.Name}}{{end}}</span><a href="/search">Поиск</a>{{if .User}}{{if .User.Staff}}<a href="/panel/">Панель</a>{{end}}{{end}}</div></footer>
+</body></html>
+{{end}}
+
+{{define "s-page"}}{{template "s-top" .}}
+<article>
+{{if .Page.Hidden}}<p class="note">{{if .Page.Draft}}Это черновик.{{else}}Эта запись выйдет позже.{{end}} Посетители её пока не видят.</p>{{end}}
+{{if .Page.Cover}}<img class="cover" src="{{.Page.Cover}}" alt="">{{end}}
+{{if not .Home}}<h1>{{.Heading}}</h1>{{end}}
+{{if .Date}}<p class="muted">{{.Date}}{{range .Tags}} · <a href="{{.URL}}">#{{.Title}}</a>{{end}}</p>{{end}}
+{{.Body}}
+{{if .User}}{{if .User.Staff}}<p class="muted"><a href="/panel/edit?id={{.Page.ID}}">Изменить страницу</a></p>{{end}}{{end}}
+</article>
+{{template "s-bottom" .}}{{end}}
+
+{{define "s-list"}}{{template "s-top" .}}
+{{if .Heading}}<h1>{{.Heading}}</h1>{{end}}
+{{if eq .Form "search"}}<form class="find" action="/search"><input type="search" name="q" value="{{.Query}}" aria-label="Что искать" autofocus><button>Найти</button></form>{{end}}
+{{if .Text}}<p>{{.Text}}</p>{{end}}
+<div class="cards">{{range .List}}<section>
+{{if .Cover}}<a href="{{.URL}}"><img src="{{.Cover}}" alt="" loading="lazy"></a>{{end}}
+<h2><a href="{{.URL}}">{{.Title}}</a></h2>
+{{if .Date}}<small>{{.Date}}{{range .Tags}} · <a href="{{.URL}}">#{{.Title}}</a>{{end}}</small>{{end}}
+{{if .Excerpt}}<p>{{.Excerpt}}</p>{{end}}{{if .Members}}<small>Только для участников</small>{{end}}
+</section>{{else}}{{if and (not .Text) (ne .Form "search")}}<p class="muted">Здесь пока ничего нет.</p>{{end}}{{end}}</div>
+{{if or .Newer .Older}}<p class="pager">{{if .Newer}}<a href="{{.Newer}}">← Новее</a>{{end}}{{if .Older}}<a href="{{.Older}}">Раньше →</a>{{end}}</p>{{end}}
+{{template "s-bottom" .}}{{end}}
+
+{{define "s-msg"}}{{template "s-top" .}}
+<div class="narrow"><h1>{{.Heading}}</h1>{{if .Text}}<p>{{.Text}}</p>{{end}}
+<p>{{if .Next}}<a href="{{.Next}}">Вернуться</a>{{else}}<a href="/">На главную</a>{{end}}</p></div>
+{{template "s-bottom" .}}{{end}}
+
+{{define "s-auth"}}{{template "s-top" .}}
+<div class="narrow"><h1>{{.Heading}}</h1>
+{{if .Ok}}<p class="ok">{{.Ok}}</p>{{end}}{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+{{if and .Insecure .Form}}<p class="note">Соединение без шифрования: пароль пройдёт по сети открытым текстом.</p>{{end}}
+{{if eq .Form "login"}}<form class="f" method="post">
+<input type="hidden" name="next" value="{{.Next}}">
+<label>E-mail<input type="email" name="email" value="{{.Email}}" autocomplete="username" required autofocus></label>
+<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
+<button>Войти</button></form>
+<p><a href="/reset">Забыли пароль?</a>{{if .S.Register}} · <a href="/register">Регистрация</a>{{end}}</p>
+{{else if eq .Form "register"}}<form class="f" method="post">
+<p class="hp" aria-hidden="true"><label>Не заполняйте это поле<input name="website" tabindex="-1" autocomplete="off"></label></p>
+<label>Как вас зовут<input name="name" maxlength="80" autocomplete="name"></label>
+<label>E-mail<input type="email" name="email" value="{{.Email}}" autocomplete="username" required></label>
+<label>Пароль, от 10 символов<input type="password" name="password" minlength="10" autocomplete="new-password" required></label>
+<button>Зарегистрироваться</button></form>
+<p>Уже есть пароль? <a href="/login">Войти</a></p>
+{{else if eq .Form "reset"}}<form class="f" method="post">
+<label>E-mail, на который вы регистрировались<input type="email" name="email" autocomplete="username" required autofocus></label>
+<button>Прислать ссылку</button></form>
+{{else if eq .Form "newpass"}}<form class="f" method="post">
+<label>Новый пароль, от 10 символов<input type="password" name="password" minlength="10" autocomplete="new-password" required autofocus></label>
+<label>Ещё раз<input type="password" name="password2" minlength="10" autocomplete="new-password" required></label>
+<button>Сохранить</button></form>
+{{else if eq .Form "account"}}<p>{{.User.Email}}</p>
+<form class="f" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Имя<input name="name" value="{{.User.Name}}" maxlength="80" autocomplete="name"></label>
+<label>Новый пароль, если хотите сменить<input type="password" name="password" minlength="10" autocomplete="new-password"></label>
+<label>Старый пароль, чтобы подтвердить смену<input type="password" name="old" autocomplete="current-password"></label>
+<button>Сохранить</button></form>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="link">Выйти</button></form>
+{{end}}</div>
+{{template "s-bottom" .}}{{end}}
+
+{{define "s-form"}}<form class="f" method="post" action="/form/{{.F.ID}}">
+<input type="hidden" name="page" value="{{.Page}}"><input type="hidden" name="sig" value="{{.Sig}}">
+<p class="hp" aria-hidden="true"><label>Не заполняйте это поле<input name="website" tabindex="-1" autocomplete="off"></label></p>
+{{range $i, $f := .F.Fields}}{{if eq $f.Type "checkbox"}}<label class="check"><input type="checkbox" name="f{{$i}}" value="1"{{if $f.Required}} required{{end}}> {{$f.Label}}</label>
+{{else}}<label>{{$f.Label}}{{if $f.Required}} <span class="req" title="обязательное поле">*</span>{{end}}
+{{if eq $f.Type "textarea"}}<textarea name="f{{$i}}" rows="5" maxlength="5000"{{if $f.Required}} required{{end}}></textarea>
+{{else if eq $f.Type "select"}}<select name="f{{$i}}"{{if $f.Required}} required{{end}}><option value="">Выберите…</option>{{range $f.Options}}<option>{{.}}</option>{{end}}</select>
+{{else}}<input type="{{$f.Type}}" name="f{{$i}}" maxlength="300"{{if $f.Required}} required{{end}}>{{end}}</label>
+{{end}}{{end}}<button>{{.F.Button}}</button></form>{{end}}
+
+{{define "s-wait"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Сайт скоро откроется</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:18px/1.6 system-ui,sans-serif;background:#f4f5f7;color:#1b1f24;padding:24px}div{max-width:520px}h1{margin:0 0 12px}</style></head>
+<body><div><h1>Сайт скоро откроется</h1><p>Он уже запущен, но ещё не настроен. Если это ваш сайт, откройте адрес из окна программы: там нужно задать название и пароль.</p></div></body></html>
+{{end}}
+`
+
+// ============================================================================
+// ВНЕШНИЙ ВИД ПАНЕЛИ
+// ============================================================================
+
+const panelCSS = `:root{--bg:#f4f5f7;--card:#fff;--text:#1b1f24;--muted:#5c6570;--line:#dde1e6;--accent:#1d5fd1;--soft:#e8effb;--red:#b3261e;--green:#1f7a3d}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1b1f26;--text:#e7e9ec;--muted:#9aa3ae;--line:#2d333d;--accent:#7aa7f7;--soft:#222c3d;--red:#ff8a80;--green:#7ed79b}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif}
+body.solo{display:grid;grid-template-columns:minmax(0,480px);place-content:center;padding:24px}
+a{color:var(--accent)}
+aside{display:flex;flex-direction:column;gap:14px;padding:20px 14px;background:var(--card);border-right:1px solid var(--line)}
+aside .logo{padding:0 10px;font-size:18px;font-weight:700;color:var(--text);text-decoration:none;overflow-wrap:anywhere}
+aside nav{display:flex;flex-direction:column;gap:2px}
+aside nav a{display:flex;justify-content:space-between;padding:8px 10px;border-radius:8px;color:var(--text);text-decoration:none}
+aside nav a:hover{background:var(--bg)}
+aside nav a.on{background:var(--soft);color:var(--accent);font-weight:600}
+aside nav b{min-width:22px;padding:0 7px;border-radius:11px;background:var(--accent);color:var(--card);font-size:13px;line-height:22px;text-align:center}
+aside .me{margin-top:auto;display:grid;gap:8px;padding:0 10px;font-size:15px}
+main{padding:28px 32px 64px;max-width:1180px;width:100%}
+h1{margin:0 0 20px;font-size:26px;line-height:1.25;overflow-wrap:anywhere}
+h2{margin:0 0 12px;font-size:19px}
+p{margin:0 0 12px}
+.card{margin:0 0 20px;padding:20px 22px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px;align-items:start}
+.nums{display:flex;flex-wrap:wrap;gap:8px 36px;margin-bottom:14px}
+.nums b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.hint,small{color:var(--muted);font-size:14.5px}
+.ok,.bad{padding:11px 15px;border-radius:9px;background:var(--card);border:1px solid var(--green);overflow-wrap:anywhere}
+.bad{border-color:var(--red)}
+.good{color:var(--green)}.err{color:var(--red)}
+.bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:16px}
+.bar.end{margin:16px 0 0}
+.push{margin-left:auto}
+button,.btn{display:inline-block;padding:9px 16px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:var(--card);font:inherit;font-weight:600;line-height:1.4;text-decoration:none;cursor:pointer}
+button:hover,.btn:hover{filter:brightness(1.1)}
+button.plain,.btn.plain{background:none;color:var(--text);border-color:var(--line);font-weight:400}
+button.red{background:none;color:var(--red);border-color:var(--line);font-weight:400}
+button.small,.btn.small{padding:4px 10px;font-size:14.5px}
+button.text{padding:0;border:0;background:none;color:var(--accent);font-weight:400;text-decoration:underline}
+a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,.editor:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+label{display:block;margin:0 0 14px}
+input,textarea,select{display:block;width:100%;margin-top:4px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit}
+input[type=checkbox],input[type=radio]{display:inline-block;width:auto;margin:0}
+input[type=color]{width:72px;height:42px;padding:4px}
+input[type=file]{padding:8px}
+label.check{display:flex;gap:9px;align-items:baseline}
+.bar input,.bar select{width:auto;margin:0}
+.bar input[name=q]{flex:1;min-width:180px}
+textarea.code{font:14.5px/1.5 ui-monospace,Menlo,Consolas,monospace}
+code{font:14.5px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:14.5px;font-weight:600;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td.acts{white-space:nowrap;text-align:right}
+td.acts form,.bar form{display:inline}
+td pre,.pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--line);border-radius:10px;font-size:13.5px;color:var(--muted)}
+.bars{display:flex;align-items:flex-end;gap:2px;height:130px;margin:10px 0 4px;border-bottom:1px solid var(--line)}
+.bars i{flex:1;min-width:2px;min-height:2px;border-radius:3px 3px 0 0;background:var(--accent)}
+.share{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;margin-bottom:9px}
+.share i{grid-column:1/-1;height:5px;border-radius:3px;background:var(--accent);min-width:2px}
+.share span{overflow-wrap:anywhere}
+.todo{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--line)}
+.todo:last-child{border:0}
+.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px}
+.thumbs figure{margin:0;min-width:0}
+.thumbs img,.thumbs .none{display:grid;place-items:center;width:100%;height:112px;object-fit:cover;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--muted)}
+.thumbs figcaption{margin:5px 0;font-size:14px;overflow-wrap:anywhere}
+.thumbs button.pick{padding:0;border:0;background:none;width:100%}
+.line{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.line input,.line select{flex:1;min-width:120px;width:auto;margin:0}
+.line button{flex:none}
+.tools{display:flex;flex-wrap:wrap;gap:4px;padding:8px;border:1px solid var(--line);border-bottom:0;border-radius:9px 9px 0 0;background:var(--bg);position:sticky;top:0;z-index:2}
+.tools button,.tools select{padding:5px 10px;font-size:14.5px;width:auto;margin:0;background:var(--card);color:var(--text);border:1px solid var(--line);font-weight:400}
+.editor{min-height:420px;padding:18px 20px;border:1px solid var(--line);border-radius:0 0 9px 9px;background:var(--card);font-size:17px;line-height:1.65;overflow-wrap:break-word}
+.editor img,.editor video{max-width:100%;height:auto;border-radius:8px}
+.editor .btn{pointer-events:none}
+.editor table,.editor td,.editor th{border:1px solid var(--line)}
+.editor blockquote{margin-left:0;padding-left:16px;border-left:4px solid var(--accent);color:var(--muted)}
+table.dns td:nth-child(2){min-width:210px}
+.swatch{display:inline-flex;gap:8px;align-items:center;margin:0 14px 8px 0}
+.swatch i{width:34px;height:24px;border:1px solid var(--line);border-radius:6px}
+dialog{width:min(860px,94vw);max-height:86vh;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--text)}
+dialog::backdrop{background:#0008}
+iframe.letter{width:100%;height:66vh;border:1px solid var(--line);border-radius:9px;background:#fff;resize:vertical}
+tr.new td{font-weight:600}
+td.who{width:26%;overflow-wrap:anywhere}
+td.when{white-space:nowrap;color:var(--muted);font-weight:400}
+.snip{color:var(--muted);font-weight:400}
+details{margin-bottom:16px}
+summary{cursor:pointer;color:var(--accent)}
+details[open] summary{margin-bottom:12px}
+@media(max-width:820px){body{display:block}aside{border-right:0;border-bottom:1px solid var(--line);padding:14px}aside nav{flex-direction:row;overflow-x:auto}aside nav a{white-space:nowrap;gap:6px}aside .me{display:flex;flex-wrap:wrap;margin:0}main{padding:20px 16px 48px}.card{padding:16px}.two{grid-template-columns:minmax(0,1fr)}}`
+
+// panelJS работает без встроенных обработчиков: всё находится по data-атрибутам.
+const panelJS = `(function(){
+"use strict";
+function $(s,r){return (r||document).querySelector(s)}
+function all(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
+function csrf(){var i=$("input[name=csrf]");return i?i.value:""}
+
+document.addEventListener("submit",function(e){
+  var q=e.target.getAttribute("data-confirm");
+  if(e.submitter&&e.submitter.getAttribute("data-confirm"))q=e.submitter.getAttribute("data-confirm");
+  if(q&&!confirm(q))e.preventDefault();
+},true);
+
+document.addEventListener("change",function(e){
+  var t=e.target;
+  if(t.hasAttribute("data-all"))all("input[name=id]",t.form).forEach(function(i){i.checked=t.checked});
+  if(t.hasAttribute("data-go"))t.form.submit();
+});
+
+function copyText(t,done){
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done);return}
+  var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();
+  try{document.execCommand("copy");done()}finally{a.remove()}
+}
+
+document.addEventListener("click",function(e){
+  var b=e.target.closest("button,[data-copy]");if(!b)return;
+  if(b.hasAttribute("data-copy")){
+    var old=b.textContent;
+    copyText(b.getAttribute("data-copy"),function(){b.textContent="Скопировано";setTimeout(function(){b.textContent=old},1500)});
+  }else if(b.hasAttribute("data-add")){
+    var box=b.closest("[data-rep]");
+    $("[data-rows]",box).appendChild($("template",box).content.firstElementChild.cloneNode(true));
+    var f=all("[data-row] input",box);if(f.length)f[f.length-1].closest("[data-row]").querySelector("input").focus();
+  }else if(b.hasAttribute("data-del")){
+    b.closest("[data-row]").remove();
+  }else if(b.hasAttribute("data-up")){
+    var row=b.closest("[data-row]");if(row.previousElementSibling)row.parentNode.insertBefore(row,row.previousElementSibling);
+  }else if(b.hasAttribute("data-link")){
+    var list=b.closest("[data-rep]"),s=$("[data-links]",list),o=s.options[s.selectedIndex];
+    $("[data-rows]",list).appendChild($("template",list).content.firstElementChild.cloneNode(true));
+    var last=all("[data-row]",list).pop(),i=all("input",last);i[0].value=o.textContent;i[1].value=o.value;
+  }
+});
+
+// Окно выбора картинки.
+var dialog=$("dialog[data-picker]"),onPick=null;
+function upload(file,done){
+  var f=new FormData();f.append("csrf",csrf());f.append("files",file);
+  fetch("/panel/upload",{method:"POST",body:f,headers:{"X-Requested-With":"fetch"}}).then(function(r){return r.json()}).then(function(j){
+    if(j.error)alert(j.error);else done(j);
+  }).catch(function(){alert("Файл не загрузился.")});
+}
+function pick(done){
+  onPick=done;
+  var box=$("[data-thumbs]",dialog);box.textContent="Загружаем…";dialog.showModal();
+  fetch("/panel/media?json=1",{headers:{"X-Requested-With":"fetch"}}).then(function(r){return r.json()}).then(function(list){
+    box.textContent="";
+    list.filter(function(m){return m.image}).forEach(function(m){
+      var b=document.createElement("button"),i=document.createElement("img");
+      b.type="button";b.className="pick";b.title=m.name;i.src=m.thumb;i.alt=m.name;i.loading="lazy";b.appendChild(i);
+      b.addEventListener("click",function(){dialog.close();onPick(m)});
+      box.appendChild(b);
+    });
+    if(!box.firstChild)box.textContent="Картинок пока нет. Загрузите первую.";
+  }).catch(function(){box.textContent="Список не загрузился."});
+}
+if(dialog){
+  $("[data-close]",dialog).addEventListener("click",function(){dialog.close()});
+  $("input[type=file]",dialog).addEventListener("change",function(){
+    if(this.files[0])upload(this.files[0],function(m){dialog.close();onPick(m)});
+    this.value="";
+  });
+  all("[data-pick]").forEach(function(b){
+    b.addEventListener("click",function(){pick(function(m){$("input[name="+b.getAttribute("data-pick")+"]").value=m.url})});
+  });
+}
+
+// Редактор страницы.
+var ed=$("[data-editor]"),src=$("[data-source]");
+if(ed&&src){
+  var form=src.form,raw=$("[data-raw]",form),tools=$(".tools",form),saved=null,dirty=false;
+  var mode=function(code){src.hidden=!code;ed.hidden=tools.hidden=code};
+  var isRaw=function(){return !!(raw&&raw.checked)};
+  var keep=function(){var s=getSelection();if(s.rangeCount&&ed.contains(s.anchorNode))saved=s.getRangeAt(0).cloneRange()};
+  var put=function(html){
+    ed.focus();
+    if(saved){var s=getSelection();s.removeAllRanges();s.addRange(saved);saved=null}
+    document.execCommand("insertHTML",false,html);dirty=true;
+  };
+  var esc=function(t){var d=document.createElement("div");d.textContent=t;return d.innerHTML.replace(/"/g,"&quot;")};
+  var insertFile=function(m){put(m.image?'<img src="'+esc(m.url)+'" alt="">':'<a href="'+esc(m.url)+'">'+esc(m.name)+"</a>")};
+  try{document.execCommand("defaultParagraphSeparator",false,"p")}catch(x){}
+  if(!isRaw())ed.innerHTML=src.value||"<p><br></p>";
+  mode(isRaw());
+  if(raw)raw.addEventListener("change",function(){if(raw.checked)src.value=ed.innerHTML;else ed.innerHTML=src.value;mode(raw.checked)});
+  ed.addEventListener("input",function(){dirty=true});
+  src.addEventListener("input",function(){dirty=true});
+  form.addEventListener("submit",function(){if(!isRaw())src.value=ed.innerHTML;dirty=false});
+  addEventListener("beforeunload",function(e){if(dirty)e.preventDefault()});
+
+  tools.addEventListener("mousedown",function(e){if(e.target.closest("button"))e.preventDefault();keep()});
+  tools.addEventListener("click",function(e){
+    var b=e.target.closest("button");if(!b)return;
+    var cmd=b.getAttribute("data-cmd"),arg=b.getAttribute("data-arg"),u;
+    if(cmd==="link"){
+      keep();u=prompt("Адрес ссылки: https://… или /kontakty","");
+      if(!u)return;
+      if(saved&&!saved.collapsed){ed.focus();var s=getSelection();s.removeAllRanges();s.addRange(saved);document.execCommand("createLink",false,u);dirty=true}
+      else put('<a href="'+esc(u)+'">'+esc(u)+"</a>");
+    }else if(cmd==="button"){
+      keep();var t=prompt("Надпись на кнопке","Подробнее");if(!t)return;
+      u=prompt("Куда ведёт кнопка","/");if(u)put('<a class="btn" href="'+esc(u)+'">'+esc(t)+"</a>&nbsp;");
+    }else if(cmd==="image"){keep();pick(insertFile)}
+    else if(cmd==="table"){put("<table><tbody><tr><th>Заголовок</th><th>Заголовок</th></tr><tr><td>…</td><td>…</td></tr><tr><td>…</td><td>…</td></tr></tbody></table><p><br></p>")}
+    else{ed.focus();document.execCommand(cmd,false,arg);dirty=true}
+  });
+  all("select[data-insert]",tools).forEach(function(s){
+    s.addEventListener("mousedown",keep);
+    s.addEventListener("change",function(){if(s.value)put("<p>"+esc(s.value)+"</p>");s.selectedIndex=0});
+  });
+
+  // Вставленный из Word и с других сайтов текст теряет чужое оформление.
+  var clean=function(html){
+    var doc=new DOMParser().parseFromString(html,"text/html");
+    all("script,style,meta,link,title,iframe,object,svg,form,input,button",doc).forEach(function(n){n.remove()});
+    all("*",doc.body).forEach(function(n){
+      Array.prototype.slice.call(n.attributes).forEach(function(a){if(["href","src","alt","colspan","rowspan"].indexOf(a.name)<0)n.removeAttribute(a.name)});
+    });
+    all("span,font,o\\:p",doc.body).forEach(function(n){while(n.firstChild)n.parentNode.insertBefore(n.firstChild,n);n.remove()});
+    return doc.body.innerHTML;
+  };
+  ed.addEventListener("paste",function(e){
+    var d=e.clipboardData;if(!d)return;
+    if(d.files&&d.files.length){e.preventDefault();keep();upload(d.files[0],insertFile);return}
+    var h=d.getData("text/html");if(h){e.preventDefault();document.execCommand("insertHTML",false,clean(h));dirty=true}
+  });
+  ed.addEventListener("drop",function(e){
+    if(e.dataTransfer&&e.dataTransfer.files.length){e.preventDefault();keep();upload(e.dataTransfer.files[0],insertFile)}
+  });
+}
+})();`
+
+const panelTemplates = `
+{{define "p-top"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} — {{.S.Name}}</title><link rel="icon" href="/_/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/_/panel.css?v={{.Ver}}"><script src="/_/panel.js?v={{.Ver}}" defer></script></head><body>
+<aside><a class="logo" href="/panel/">{{.S.Name}}</a>
+<nav>{{range .Tabs}}<a href="{{.URL}}"{{if .On}} class="on"{{end}}>{{.Title}}{{if .N}} <b>{{.N}}</b>{{end}}</a>{{end}}</nav>
+<div class="me"><a href="/" target="_blank">Открыть сайт</a><span class="hint">{{.User.Title}}</span>
+<form method="post" action="/panel/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="text">Выйти</button></form></div></aside>
+<main><h1>{{.Title}}</h1>
+{{if .Ok}}<p class="ok">{{.Ok}}</p>{{end}}{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+{{end}}
+{{define "p-bottom"}}</main></body></html>
+{{end}}
+
+{{define "p-picker"}}<dialog data-picker><div class="bar"><h2>Выберите картинку</h2>
+<label class="btn push">Загрузить новую<input type="file" accept="image/*" hidden></label><button type="button" class="plain" data-close>Закрыть</button></div>
+<div class="thumbs" data-thumbs></div></dialog>{{end}}
+
+{{define "p-login"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Вход — {{.S.Name}}</title><link rel="icon" href="/_/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/_/panel.css"></head>
+<body class="solo"><div class="card"><h1>{{.S.Name}}</h1>
+{{if .Ok}}<p class="ok">{{.Ok}}</p>{{end}}{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+{{if .Insecure}}<p class="bad">Соединение без шифрования: пароль пройдёт по сети открытым текстом. Включите HTTPS в разделе «Домен и HTTPS».</p>{{end}}
+<form method="post"><input type="hidden" name="next" value="{{.Next}}">
+<label>E-mail<input type="email" name="email" value="{{.Email}}" autocomplete="username" required autofocus></label>
+<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
+<button>Войти</button></form>
+<details class="hint"><summary>Забыли пароль?</summary>
+<p>Если на сайте включена почта, <a href="/panel/reset">получите ссылку письмом</a>.</p>
+<p>Если нет, положите в папку сайта пустой файл reset.txt и запустите программу заново: откроется страница для нового пароля.{{if .Text}} Папка сайта: <code>{{.Text}}</code>{{end}}</p></details>
+</div></body></html>
+{{end}}
+
+{{define "p-setup"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Новый сайт</title><link rel="stylesheet" href="/_/panel.css"></head>
+<body class="solo"><div class="card">
+{{if .NeedKey}}<h1>Сайт ещё не настроен</h1>{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+<p>Адрес с ключом напечатан в окне программы. Откройте его или вставьте ключ сюда.</p>
+<form method="get" action="/panel/setup"><label>Ключ<input name="key" required autofocus></label><button>Продолжить</button></form>
+{{else}}<h1>Ваш новый сайт</h1><p>Он уже работает на этом компьютере. Осталось несколько вопросов, всё это можно поменять потом.</p>
+{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+<form method="post" action="/panel/setup"><input type="hidden" name="key" value="{{.Key}}">
+<label>Название сайта<input name="name" value="{{.Name}}" maxlength="80" required autofocus></label>
+<label>Чем вы занимаетесь, одной фразой<input name="tagline" value="{{.Tagline}}" maxlength="200"></label>
+<p>Что это будет</p>
+<label class="check"><input type="radio" name="kind" value="card"{{if or (eq .Kind "") (eq .Kind "card")}} checked{{end}}> Сайт о себе или о деле: главная, о нас, контакты с формой</label>
+<label class="check"><input type="radio" name="kind" value="blog"{{if eq .Kind "blog"}} checked{{end}}> Блог</label>
+<label class="check"><input type="radio" name="kind" value="empty"{{if eq .Kind "empty"}} checked{{end}}> Пустой сайт</label>
+<label>Ваш e-mail, по нему вы будете входить<input type="email" name="email" value="{{.Email}}" autocomplete="username" required></label>
+<label>Пароль, от 10 символов<input type="password" name="password" minlength="10" autocomplete="new-password" required></label>
+<label>Пароль ещё раз<input type="password" name="password2" minlength="10" autocomplete="new-password" required></label>
+<button>Готово</button></form>{{end}}
+</div></body></html>
+{{end}}
+
+{{define "p-home"}}{{template "p-top" .}}
+{{if .D.Todo}}<section class="card"><h2>Что дальше</h2>{{range .D.Todo}}<div class="todo"><span>{{.Text}}</span><a class="btn small" href="{{.URL}}">{{.Link}}</a></div>{{end}}</section>{{end}}
+<section class="card"><h2>Посещения за 30 дней</h2><div class="nums"><span><b>{{.D.Views}}</b>просмотров</span><span><b>{{.D.Visitors}}</b>посетителей</span></div>
+<div class="bars">{{range .D.Bars}}<i style="height:{{.H}}%" title="{{.Title}}"></i>{{end}}</div><p class="hint"><a href="/panel/stats">Подробнее</a></p></section>
+<div class="two"><section class="card"><h2>Сайт</h2><p>Адрес: <a href="/" target="_blank">{{.D.URL}}</a></p>
+<p>Страниц: {{.D.Pages}}, записей в блоге: {{.D.Posts}}, файлов: {{.D.Files}}.</p>
+<div class="bar"><a class="btn small" href="/panel/edit">Новая страница</a><a class="btn small plain" href="/panel/edit?kind=post">Новая запись</a></div></section>
+{{if .Admin}}<section class="card"><h2>Сохранность</h2><p>Последний бэкап: {{.D.Backup}}.</p><p class="hint">Всё, что есть на сайте, лежит в папке <code>{{.D.Dir}}</code></p>
+<div class="bar"><a class="btn small plain" href="/panel/backup">Бэкапы</a></div></section>{{end}}</div>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-pages"}}{{template "p-top" .}}
+<div class="bar"><a class="btn" href="/panel/edit{{if eq .D.Kind "post"}}?kind=post{{end}}">{{if eq .D.Kind "post"}}Новая запись{{else}}Новая страница{{end}}</a></div>
+<section class="card">{{if .D.Items}}<div class="scroll"><table><tr><th>Название</th><th>Адрес</th><th>{{if eq .D.Kind "post"}}Дата{{else}}Изменена{{end}}</th><th></th></tr>
+{{range .D.Items}}<tr><td><a href="/panel/edit?id={{.ID}}">{{.Title}}</a>
+{{if eq .ID $.D.Home}} <span class="tag">главная</span>{{end}}{{if .Draft}} <span class="tag">черновик</span>{{else if .Hidden}} <span class="tag">выйдет {{dt .Published}}</span>{{end}}{{if eq .Access "members"}} <span class="tag">для участников</span>{{end}}</td>
+<td><a href="{{.URL}}" target="_blank">{{.URL}}</a></td><td>{{if eq .Kind "post"}}{{date .Published}}{{else}}{{date .Updated}}{{end}}</td>
+<td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+{{if and $.Admin (eq .Kind "page") (ne .ID $.D.Home)}}<button class="plain small" name="do" value="home">Сделать главной</button>{{end}}
+<button class="plain small" name="do" value="copy">Копия</button>
+<button class="red small" name="do" value="delete" data-confirm="Удалить «{{.Title}}»? Вернуть можно будет только из бэкапа.">Удалить</button></form></td></tr>{{end}}</table></div>
+{{else}}<p>Здесь пока пусто.</p>{{end}}</section>
+{{if and $.Admin (eq .D.Kind "page") .D.Home}}<p class="hint">Вместо главной страницы можно показывать ленту блога: для этого при настройке выбирают «Блог».</p>{{end}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-edit"}}{{template "p-top" .}}
+<form method="post" action="/panel/edit"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="{{.D.P.ID}}"><input type="hidden" name="kind" value="{{.D.P.Kind}}">
+<section class="card"><label>Заголовок<input name="title" value="{{.D.P.Title}}" maxlength="200" required{{if not .D.P.ID}} autofocus{{end}}></label>
+<div class="tools" hidden>
+<button type="button" data-cmd="formatBlock" data-arg="p">Текст</button><button type="button" data-cmd="formatBlock" data-arg="h2">Заголовок</button><button type="button" data-cmd="formatBlock" data-arg="h3">Подзаголовок</button>
+<button type="button" data-cmd="bold"><b>Ж</b></button><button type="button" data-cmd="italic"><i>К</i></button><button type="button" data-cmd="underline"><u>Ч</u></button>
+<button type="button" data-cmd="insertUnorderedList">• Список</button><button type="button" data-cmd="insertOrderedList">1. Список</button><button type="button" data-cmd="formatBlock" data-arg="blockquote">Цитата</button>
+<button type="button" data-cmd="link">Ссылка</button><button type="button" data-cmd="unlink">Убрать ссылку</button><button type="button" data-cmd="image">Картинка</button><button type="button" data-cmd="button">Кнопка</button><button type="button" data-cmd="table">Таблица</button>
+<button type="button" data-cmd="justifyLeft">Влево</button><button type="button" data-cmd="justifyCenter">По центру</button>
+<button type="button" data-cmd="removeFormat">Очистить</button><button type="button" data-cmd="undo">Отменить</button><button type="button" data-cmd="redo">Вернуть</button>
+<select data-insert aria-label="Вставить"><option value="">Вставить…</option>{{range .D.Forms}}<option value="[[form:{{.ID}}]]">Форма «{{.Title}}»</option>{{end}}{{range .D.Tables}}<option value="[[table:{{.}}]]">Таблица «{{.}}»</option>{{end}}<option value="[[posts:5]]">Последние записи блога</option></select></div>
+<div class="editor" data-editor contenteditable="true" role="textbox" aria-multiline="true" aria-label="Текст страницы" hidden></div>
+<textarea class="code" name="body" rows="22" data-source aria-label="Текст страницы в HTML">{{.D.P.Body}}</textarea>
+{{if .Admin}}<label class="check"><input type="checkbox" name="raw" value="1" data-raw{{if .D.P.Raw}} checked{{end}}> Свой HTML: показать код и сохранить его без изменений, вместе со скриптами</label>{{end}}
+<div class="bar end"><button name="save" value="publish">{{if and .D.P.ID (not .D.P.Draft)}}Сохранить{{else}}Опубликовать{{end}}</button><button class="plain" name="save" value="draft">В черновики</button>
+{{if .D.P.ID}}<a class="btn plain" href="{{if .D.IsHome}}/{{else}}{{.D.P.URL}}{{end}}" target="_blank">Посмотреть</a>{{end}}<a class="push" href="{{.D.List}}">К списку</a></div></section>
+<details{{if eq .D.P.Kind "post"}} open{{end}}><summary>Дополнительно</summary><section class="card">
+<label>Адрес страницы<input name="slug" value="{{.D.P.Slug}}" maxlength="80" placeholder="сделаем из заголовка"></label>
+<label>Обложка<span class="line"><input name="cover" value="{{.D.P.Cover}}"><button type="button" class="plain" data-pick="cover">Выбрать</button></span></label>
+{{if eq .D.P.Kind "post"}}<label>Метки через запятую<input name="tags" value="{{join .D.P.Tags}}"></label>
+<label>Краткое описание для ленты<textarea name="excerpt" rows="2" maxlength="500">{{.D.P.Excerpt}}</textarea></label>{{end}}
+<label>Дата публикации. Если поставить будущую, страница появится сама<input type="datetime-local" name="published" value="{{.D.When}}"></label>
+<label>Описание для поисковиков<input name="seo" value="{{.D.P.SEO}}" maxlength="300"></label>
+<label>Кто видит<select name="access"><option value="">Все</option><option value="members"{{if eq .D.P.Access "members"}} selected{{end}}>Только вошедшие на сайт</option></select></label>
+</section></details></form>{{template "p-picker" .}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-media"}}{{template "p-top" .}}
+<section class="card"><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Загрузить файлы<input type="file" name="files" multiple required></label><button>Загрузить</button></form>
+<p class="hint">Фотографии уменьшаются до 2400 точек, место съёмки из них убирается.</p></section>
+<form class="bar" method="get"><input name="q" value="{{.D.Q}}" placeholder="Найти по имени"><button class="plain">Найти</button><span class="hint push">Занято: {{.D.Total}}</span></form>
+<section class="card">{{if .D.Items}}<div class="thumbs">{{range .D.Items}}<figure>
+<a href="{{.URL}}" target="_blank">{{if .Preview}}<img src="{{.Preview}}" alt="{{.Name}}" loading="lazy">{{else}}<span class="none">файл</span>{{end}}</a>
+<figcaption>{{.Name}}<br><small>{{bytes .Size}}</small></figcaption>
+<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+<button type="button" class="plain small" data-copy="{{.URL}}">Адрес</button> <button class="red small" name="do" value="delete" data-confirm="Удалить «{{.Name}}»? На страницах, где он стоит, будет пустое место.">Удалить</button></form></figure>{{end}}</div>
+{{else}}<p>Файлов нет.</p>{{end}}</section>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-entries"}}{{template "p-top" .}}
+<form class="bar" method="get"><select name="form" data-go aria-label="Форма"><option value="">Все формы</option>{{range .D.Forms}}<option value="{{.ID}}"{{if eq .ID $.D.Form}} selected{{end}}>{{.Title}}</option>{{end}}</select>
+<button class="plain">Показать</button>{{if .D.Items}}<a class="btn plain" href="/panel/entries?form={{.D.Form}}&amp;csv=1">Скачать для Excel</a>{{end}}</form>
+<section class="card">{{if .D.Items}}<form class="bar" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="form" value="{{.D.Form}}"><span>Всего: {{.D.Total}}</span><button class="plain small push" name="do" value="readall">Отметить всё просмотренным</button></form>
+<div class="scroll"><table>{{range .D.Items}}<tr{{if .New}} class="new"{{end}}><td class="when">{{dt .At}}<br><small>{{index $.D.Titles .Form}}<br>{{.Page}}</small></td>
+<td>{{range .Values}}<div><small>{{.Label}}</small><pre>{{.Value}}</pre></div>{{end}}</td>
+<td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="form" value="{{$.D.Form}}"><input type="hidden" name="id" value="{{.ID}}">
+<button class="plain small" name="do" value="read">{{if .New}}Просмотрено{{else}}Новая{{end}}</button> <button class="red small" name="do" value="delete" data-confirm="Удалить эту заявку?">Удалить</button></form></td></tr>{{end}}</table></div>
+{{if .D.Older}}<p><a href="{{.D.Older}}">Раньше →</a></p>{{end}}{{else}}<p>Заявок нет.</p>{{end}}</section>
+{{if .Admin}}<section class="card"><h2>Формы</h2><p class="hint">Форму вставляют в страницу кнопкой «Вставить…» в редакторе.</p>
+<table>{{range .D.Forms}}<tr><td><a href="/panel/form?id={{.ID}}">{{.Title}}</a></td><td><code>[[form:{{.ID}}]]</code></td>
+<td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="red small" name="do" value="dropform" data-confirm="Удалить форму «{{.Title}}»? Заявки останутся.">Удалить</button></form></td></tr>{{end}}</table>
+<div class="bar end"><a class="btn plain" href="/panel/form">Новая форма</a></div></section>{{end}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-field"}}<div class="line" data-row><input name="label" placeholder="Название поля" value="{{.F.Label}}" maxlength="100">
+<select name="type" aria-label="Вид поля">{{range .Types}}<option value="{{index . 0}}"{{if eq (index . 0) $.F.Type}} selected{{end}}>{{index . 1}}</option>{{end}}</select>
+<select name="req" aria-label="Обязательное"><option value="">можно пропустить</option><option value="1"{{if .F.Required}} selected{{end}}>обязательное</option></select>
+<input name="options" placeholder="Варианты через запятую" value="{{join .F.Options}}">
+<button type="button" class="plain small" data-up>Выше</button><button type="button" class="red small" data-del>Убрать</button></div>{{end}}
+
+{{define "p-form"}}{{template "p-top" .}}
+<form method="post" action="/panel/form"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="{{.D.F.ID}}">
+<section class="card"><label>Название формы<input name="title" value="{{.D.F.Title}}" maxlength="100" required></label>
+<h2>Поля</h2><div data-rep><div data-rows>{{range .D.F.Fields}}{{template "p-field" (pair "F" . "Types" $.D.Types)}}{{end}}</div>
+<template>{{template "p-field" (pair "F" (emptyField) "Types" .D.Types)}}</template><button type="button" class="plain small" data-add>Добавить поле</button></div></section>
+<section class="card"><label>Надпись на кнопке<input name="button" value="{{.D.F.Button}}" maxlength="40"></label>
+<label>Что ответить после отправки<textarea name="thanks" rows="2" maxlength="500">{{.D.F.Thanks}}</textarea></label>
+<label>Куда присылать письмо о новой заявке<input type="email" name="notify" value="{{.D.F.Notify}}" placeholder="{{.S.Notify}}"></label>
+{{if not .D.MailOn}}<p class="hint">Почта сайта пока выключена, поэтому письма не уходят. Заявки видны здесь, в разделе «Заявки».</p>{{end}}
+{{if and .D.F.ID (eq .D.Mode "files")}}<p class="hint">Для готового сайта: <code>&lt;form method="post" action="/form/{{.D.F.ID}}"&gt;</code>, поля называются f0, f1, f2… по порядку.</p>{{end}}
+<div class="bar end"><button>Сохранить</button><a href="/panel/entries">К заявкам</a></div></section></form>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-menuitem"}}<div class="line" data-row><input name="menu_title" placeholder="Надпись" value="{{.Title}}" maxlength="60"><input name="menu_url" placeholder="Адрес" value="{{.URL}}"><button type="button" class="plain small" data-up>Выше</button><button type="button" class="red small" data-del>Убрать</button></div>{{end}}
+
+{{define "p-design"}}{{template "p-top" .}}
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<section class="card"><h2>Цвета и шрифт</h2><div>{{range .D.Themes}}<label class="swatch"><input type="radio" name="theme" value="{{.ID}}"{{if eq .ID $.S.Theme}} checked{{end}}><i style="background:{{.BG}}"></i>{{.Title}}</label>{{end}}</div>
+<label>Цвет кнопок и ссылок<input type="color" name="accent" value="{{.S.Accent}}"></label>
+<label>Шрифт<select name="font"><option value="sans">Обычный</option><option value="serif"{{if eq .S.Font "serif"}} selected{{end}}>Книжный, с засечками</option><option value="soft"{{if eq .S.Font "soft"}} selected{{end}}>Мягкий</option><option value="mono"{{if eq .S.Font "mono"}} selected{{end}}>Как на пишущей машинке</option></select></label>
+<label>Логотип вместо названия<span class="line"><input name="logo" value="{{.S.Logo}}"><button type="button" class="plain" data-pick="logo">Выбрать</button></span></label>
+<label>Текст внизу страниц<textarea name="footer" rows="3" maxlength="2000" placeholder="© {{.S.Name}}">{{.S.Footer}}</textarea></label></section>
+<section class="card"><h2>Меню</h2>{{if .D.Auto}}<p class="hint">Сейчас меню собирается само из ваших страниц. Если сохранить список, оно останется таким, как здесь.</p>{{end}}
+<div data-rep><div data-rows>{{range .D.Menu}}{{template "p-menuitem" .}}{{end}}</div><template>{{template "p-menuitem" (emptyMenu)}}</template>
+<div class="bar end"><select data-links aria-label="Страница">{{range .D.Links}}<option value="{{.URL}}">{{.Title}}</option>{{end}}</select><button type="button" class="plain small" data-link>Добавить страницу</button><button type="button" class="plain small" data-add>Добавить свой адрес</button></div></div></section>
+<details><summary>Для тех, кто знает HTML и CSS</summary><section class="card"><label>Свои стили (CSS)<textarea class="code" name="css" rows="8">{{.S.CSS}}</textarea></label>
+<label>Код в начало каждой страницы, например счётчик<textarea class="code" name="head" rows="6">{{.S.Head}}</textarea></label></section></details>
+<button>Сохранить</button></form>{{template "p-picker" .}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-users"}}{{template "p-top" .}}
+<section class="card"><div class="scroll"><table><tr><th>Кто</th><th>Роль</th><th>Был на сайте</th><th></th></tr>{{range .D.Items}}<tr>
+<td>{{.Title}}{{if eq .ID $.D.Me}} <span class="tag">это вы</span>{{end}}{{if .Blocked}} <span class="tag">закрыт</span>{{end}}{{if not .Confirmed}} <span class="tag">e-mail не подтверждён</span>{{end}}<br><small>{{.Email}}</small></td>
+<td><form method="post" class="line"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="do" value="role">
+<select name="role" aria-label="Роль">{{$role := .Role}}{{range $k, $v := $.D.Roles}}<option value="{{$k}}"{{if eq $k $role}} selected{{end}}>{{$v}}</option>{{end}}</select><button class="plain small">Сменить</button></form></td>
+<td class="when">{{dt .Seen}}</td><td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+<button class="plain small" name="do" value="link">Новый пароль</button> <button class="plain small" name="do" value="block">{{if .Blocked}}Открыть вход{{else}}Закрыть вход{{end}}</button>
+<button class="red small" name="do" value="delete" data-confirm="Удалить {{.Email}}?">Удалить</button></form></td></tr>{{end}}</table></div>
+<p class="hint">Владелец может всё. Редактор пишет страницы, загружает файлы и видит заявки. Участник — обычный посетитель со своим входом, ему видны страницы «только для вошедших».</p></section>
+<section class="card"><h2>Добавить человека</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="create">
+<label>E-mail<input type="email" name="email" required></label><label>Имя<input name="name" maxlength="80"></label>
+<label>Роль<select name="role"><option value="editor">Редактор</option><option value="member">Участник</option><option value="admin">Владелец</option></select></label>
+<label>Пароль, от 10 символов<input name="password" minlength="10" autocomplete="off" required></label><button>Добавить</button></form>
+<p class="hint">{{if .D.Register}}Посетители могут регистрироваться и сами.{{else}}Посетители сами не регистрируются. Это включается в «Настройках».{{end}}</p></section>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-share"}}{{if .}}{{range .}}<div class="share"><span>{{.Name}}</span><b>{{.N}}</b><i style="width:{{.Pct}}%"></i></div>{{end}}{{else}}<p class="hint">Пока нет данных.</p>{{end}}{{end}}
+
+{{define "p-stats"}}{{template "p-top" .}}
+<div class="bar">{{range .D.Periods}}<a class="btn small{{if ne . $.D.Days}} plain{{end}}" href="/panel/stats?days={{.}}">{{.}} дней</a>{{end}}</div>
+<section class="card"><div class="nums"><span><b>{{.D.Views}}</b>просмотров</span><span><b>{{.D.Visitors}}</b>посетителей по дням</span></div><div class="bars">{{range .D.Bars}}<i style="height:{{.H}}%" title="{{.Title}}"></i>{{end}}</div></section>
+<div class="two"><section class="card"><h2>Страницы</h2>{{template "p-share" .D.Pages}}</section><section class="card"><h2>Откуда приходят</h2>{{template "p-share" .D.Refs}}</section></div>
+<p class="hint">Сайт считает посещения сам: без cookie, без чужих счётчиков и не записывая адреса посетителей. Роботы и вы сами не учитываются.</p>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-coltype"}}<select name="type" aria-label="Что хранится">{{range .}}<option value="{{index . 0}}">{{index . 1}}</option>{{end}}</select>{{end}}
+
+{{define "p-data"}}{{template "p-top" .}}
+<div class="bar"><a class="btn plain" href="/panel/sql">Запросы SQL</a></div>
+<section class="card"><h2>Таблицы</h2>{{if .D.Tables}}<table><tr><th>Название</th><th>Строк</th><th>Столбцы</th></tr>{{range .D.Tables}}<tr><td><a href="/panel/table?t={{.Name}}">{{.Name}}</a>{{if .Public}} <span class="tag">видна на сайте</span>{{end}}</td><td>{{.Rows}}</td><td><small>{{range $i, $c := .Columns}}{{if $i}}, {{end}}{{$c.Name}}{{end}}</small></td></tr>{{end}}</table>{{else}}<p>Таблиц пока нет. В них удобно держать товары, цены, расписание, список клиентов.</p>{{end}}</section>
+<div class="two"><section class="card"><h2>Новая таблица</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="create">
+<label>Название<input name="name" maxlength="60" placeholder="Товары" required></label><p>Столбцы</p>
+<div data-rep><div data-rows><div class="line" data-row><input name="col" placeholder="Название" maxlength="60">{{template "p-coltype" .D.Types}}<button type="button" class="red small" data-del>Убрать</button></div></div>
+<template><div class="line" data-row><input name="col" placeholder="Название" maxlength="60">{{template "p-coltype" .D.Types}}<button type="button" class="red small" data-del>Убрать</button></div></template>
+<button type="button" class="plain small" data-add>Ещё столбец</button></div><div class="bar end"><button>Создать</button></div></form></section>
+<section class="card"><h2>Таблица из Excel</h2><p class="hint">Сохраните лист как CSV. В первой строке должны быть названия столбцов.</p><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="csv">
+<label>Файл CSV<input type="file" name="files" accept=".csv,.txt" required></label><label>Название таблицы<input name="name" maxlength="60" placeholder="возьмём из имени файла"></label><button>Загрузить</button></form></section></div>
+<details><summary>Доступ для своих программ</summary><section class="card"><p>Программа с ключом может выполнять SQL по сети:</p>
+<p><code>curl -H "Authorization: Bearer КЛЮЧ" -d '{"sql":"SELECT * FROM Товары WHERE id = ?","args":[1]}' {{.D.URL}}/api/sql</code></p>
+{{if .D.Keys}}<table><tr><th>Ключ</th><th>Можно</th><th>Пользовались</th><th></th></tr>{{range .D.Keys}}<tr><td>{{.Name}}</td><td>{{if .Write}}читать и менять{{else}}только читать{{end}}</td><td>{{dt .Used}}</td><td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="red small" name="do" value="dropkey" data-confirm="Удалить ключ?">Удалить</button></form></td></tr>{{end}}</table>{{end}}
+<form class="line" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="key"><input name="name" placeholder="Для чего ключ" maxlength="60" required><select name="write" aria-label="Права"><option value="">только читать</option><option value="1">читать и менять</option></select><button class="plain">Создать ключ</button></form></section></details>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-table"}}{{template "p-top" .}}
+<form class="bar" method="get"><input type="hidden" name="t" value="{{.D.T.Name}}"><input name="q" value="{{.D.Q}}" placeholder="Найти в таблице"><button class="plain">Найти</button>
+<a class="btn" href="/panel/table?t={{.D.T.Name}}&amp;new=1">Добавить строку</a><a class="btn plain" href="/panel/table?t={{.D.T.Name}}&amp;csv=1">Скачать для Excel</a><a class="push" href="/panel/data">Все таблицы</a></form>
+{{if or .D.Edit .D.New}}<section class="card"><h2>{{if .D.Edit}}Строка {{.D.Edit}}{{else}}Новая строка{{end}}</h2><form method="post" action="/panel/table?t={{.D.T.Name}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="row"><input type="hidden" name="id" value="{{.D.Edit}}">
+{{range $i, $c := .D.Cells}}<label>{{$c.Name}}{{if eq $c.Type "BOOLEAN"}}<select name="c{{$i}}"><option value="">не указано</option><option value="да"{{if eq $c.Value "да"}} selected{{end}}>да</option><option value="нет"{{if eq $c.Value "нет"}} selected{{end}}>нет</option></select>
+{{else if eq $c.Type "DATE"}}<input type="date" name="c{{$i}}" value="{{$c.Value}}">{{else if eq $c.Type "DATETIME"}}<input type="datetime-local" name="c{{$i}}" value="{{$c.Value}}">
+{{else if eq $c.Type "TEXT"}}<textarea name="c{{$i}}" rows="{{if $c.Long}}8{{else}}1{{end}}">{{$c.Value}}</textarea>{{else}}<input name="c{{$i}}" value="{{$c.Value}}" inputmode="decimal">{{end}}</label>{{end}}
+<div class="bar end"><button>Сохранить</button><a href="/panel/table?t={{.D.T.Name}}">Отмена</a></div></form></section>{{end}}
+<section class="card">{{if .D.Rows}}<div class="scroll"><table><tr>{{range .D.Cols}}<th>{{.}}</th>{{end}}<th></th></tr>{{range .D.Rows}}<tr>{{range .}}<td><pre>{{.}}</pre></td>{{end}}
+<td class="acts"><a class="btn plain small" href="/panel/table?t={{$.D.T.Name}}&amp;edit={{index . 0}}">Изменить</a> <form method="post" action="/panel/table?t={{$.D.T.Name}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{index . 0}}"><button class="red small" name="do" value="delrow" data-confirm="Удалить строку {{index . 0}}?">Удалить</button></form></td></tr>{{end}}</table></div>
+<div class="bar end"><span class="hint">Строк: {{.D.Total}}</span>{{if .D.Newer}}<a href="{{.D.Newer}}">← Новее</a>{{end}}{{if .D.Older}}<a href="{{.D.Older}}">Раньше →</a>{{end}}</div>{{else}}<p>Строк нет.</p>{{end}}</section>
+<details><summary>Столбцы и доступ</summary><section class="card"><table>{{range .D.T.Columns}}<tr><td>{{.Name}}</td><td><small>{{.Type}}</small></td><td class="acts"><form method="post" action="/panel/table?t={{$.D.T.Name}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="red small" name="do" value="dropcol" data-confirm="Удалить столбец «{{.Name}}» вместе с данными?">Удалить</button></form></td></tr>{{end}}</table>
+<form class="line" method="post" action="/panel/table?t={{.D.T.Name}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="addcol"><input name="name" placeholder="Новый столбец" maxlength="60" required>{{template "p-coltype" .D.Types}}<button class="plain small">Добавить столбец</button></form>
+<form class="bar" method="post" action="/panel/table?t={{.D.T.Name}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="on" value="{{if .D.T.Public}}0{{else}}1{{end}}">
+<span>{{if .D.T.Public}}Таблицу можно вставить в страницу: <code>[[table:{{.D.T.Name}}]]</code>{{else}}Сейчас таблицу видно только в панели.{{end}}</span><button class="plain small" name="do" value="public">{{if .D.T.Public}}Закрыть для сайта{{else}}Разрешить показывать на сайте{{end}}</button>
+<button class="red small push" name="do" value="drop" data-confirm="Удалить таблицу «{{.D.T.Name}}» со всеми строками?">Удалить таблицу</button></form></section></details>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-sql"}}{{template "p-top" .}}
+<section class="card"><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><label>Запрос<textarea class="code" name="sql" rows="7" spellcheck="false" autofocus>{{.D.SQL}}</textarea></label><button>Выполнить</button> <a href="/panel/data">К таблицам</a></form></section>
+{{if .D.Done}}<section class="card">{{if .D.Note}}<p class="good">{{.D.Note}}</p>{{end}}{{if .D.Cols}}<div class="scroll"><table><tr>{{range .D.Cols}}<th>{{.}}</th>{{end}}</tr>{{range .D.Rows}}<tr>{{range .}}<td><pre>{{.}}</pre></td>{{end}}</tr>{{end}}</table></div><p class="hint">Строк: {{.D.Total}}{{if gt .D.Total 500}}, показаны первые 500{{end}}.</p>{{end}}<p class="hint">Время: {{.D.Took}}</p></section>{{end}}
+<section class="card"><h2>Что можно</h2><p class="hint">SELECT с JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT; INSERT, UPDATE, DELETE; CREATE, ALTER и DROP TABLE; SHOW TABLES, DESCRIBE. Имена из нескольких слов берите в двойные кавычки, текст — в одинарные. У каждой таблицы есть столбец id.</p>
+<p><code>SELECT город, COUNT(*) AS сколько FROM Клиенты GROUP BY город ORDER BY сколько DESC</code></p>
+{{if .D.Tables}}<table>{{range .D.Tables}}<tr><td>{{.Name}}</td><td><small>id{{range .Columns}}, {{.Name}} {{.Type}}{{end}}</small></td></tr>{{end}}</table>{{end}}</section>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-mail"}}{{template "p-top" .}}
+{{if not .D.On}}<section class="card"><p>Почта на своём домене: ящики вроде info@{{if .D.Domain}}{{.D.Domain}}{{else}}ваш-домен.ru{{end}}, которые можно читать здесь, в браузере и на телефоне.</p>
+{{if .D.Domain}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="do" value="on">Включить почту</button></form>{{else}}<p>Сначала нужен домен. <a href="/panel/domain">Подключить</a></p>{{end}}
+<p class="hint">Чтобы письма ходили, у сервера должен быть открыт порт 25. Многие провайдеры и хостинги его закрывают, об этом стоит спросить у них.</p></section>{{else}}
+<section class="card"><h2>Ящики</h2>{{if .D.Boxes}}<div class="scroll"><table><tr><th>Адрес</th><th>Писем</th><th>Занято</th><th></th></tr>{{range .D.Boxes}}<tr><td>{{.Addr}}{{if .Unread}} <span class="tag">новых: {{.Unread}}</span>{{end}}<br><small>{{.Name}}{{if .Aliases}} · ещё {{join .Aliases}}{{end}}{{if .Forward}} · копии на {{.Forward}}{{end}}</small></td><td>{{.Count}}</td><td>{{.Size}}</td>
+<td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="local" value="{{.Local}}"><button class="small" name="do" value="open">Читать</button> <a class="btn plain small" href="/panel/mail?edit={{.Local}}">Изменить</a> <button class="red small" name="do" value="dropbox" data-confirm="Удалить ящик {{.Addr}} и все его письма?">Удалить</button></form></td></tr>{{end}}</table></div>{{else}}<p>Ящиков пока нет. Создайте первый, например info.</p>{{end}}
+<p class="hint">Владельцы ящиков входят сами по адресу <a href="/mail" target="_blank">/mail</a>.</p></section>
+<div class="two"><section class="card"><h2>{{if .D.Edit}}Ящик {{.D.Edit.Local}}{{else}}Новый ящик{{end}}</h2><form method="post" action="/panel/mail"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="box"><input type="hidden" name="new" value="{{if .D.Edit}}0{{else}}1{{end}}">
+<label>Имя до @{{.D.Domain}}<input name="local" value="{{if .D.Edit}}{{.D.Edit.Local}}{{end}}" maxlength="60" placeholder="info" required{{if .D.Edit}} readonly{{end}}></label>
+<label>Имя отправителя<input name="name" value="{{if .D.Edit}}{{.D.Edit.Name}}{{end}}" maxlength="80"></label>
+<label>{{if .D.Edit}}Новый пароль, если нужно сменить{{else}}Пароль, от 10 символов{{end}}<input name="password" minlength="10" autocomplete="off"{{if not .D.Edit}} required{{end}}></label>
+<label>Другие имена этого ящика через запятую; * — все остальные письма домена<input name="aliases" value="{{if .D.Edit}}{{join .D.Edit.Aliases}}{{end}}"></label>
+<label>Пересылать копии на адрес<input type="email" name="forward" value="{{if .D.Edit}}{{.D.Edit.Forward}}{{end}}"></label><button>Сохранить</button></form></section>
+<section class="card"><h2>Телефон и почтовые программы</h2><p>Сервер: <code>{{.D.Domain}}</code>, имя — адрес ящика целиком, пароль — от ящика.</p>
+<table>{{range .D.Ports}}<tr><td>{{.Title}}</td><td>{{if .Port}}порт {{.Port}}{{if ne .Port .Std}} <span class="err">вместо {{.Std}}</span>{{end}}{{else}}<span class="err">не открылся</span>{{end}}{{if .Err}}<br><small>{{.Err}}</small>{{end}}</td></tr>{{end}}</table>
+<p class="hint">Телефон согласится на шифрование, когда у домена будет сертификат: <a href="/panel/domain">Домен и HTTPS</a>. Там же почтовые записи DNS.</p></section></div>
+{{if .D.Queue}}<section class="card"><h2>Ещё не доставлено</h2><div class="scroll"><table>{{range .D.Queue}}<tr><td>{{.subject}}<br><small>{{range $i, $x := .to}}{{if $i}}, {{end}}{{$x}}{{end}}</small></td><td>{{if eq .state "failed"}}<span class="err">не дошло</span>{{else}}ждёт{{end}}, попыток: {{.attempts}}{{if .last_error}}<br><small>{{.last_error}}</small>{{end}}</td>
+<td class="acts"><form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.id}}"><button class="red small" name="do" value="dropmail" data-confirm="Убрать письмо из очереди? Оно не будет отправлено.">Убрать</button></form></td></tr>{{end}}</table></div>
+<form class="bar end" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="plain" name="do" value="flush">Попробовать сейчас</button></form></section>{{end}}
+<details{{if .D.Relay}} open{{end}}><summary>Отправлять через другой сервер</summary><section class="card"><p class="hint">Нужно, если провайдер закрыл порт 25: письма уйдут через почтовый сервис, где у вас есть учётная запись.</p><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="relay">
+<label>Сервер и порт<input name="relay" value="{{.D.Relay}}" placeholder="smtp.example.com:465"></label><label>Имя для входа<input name="user" value="{{.D.RelayUser}}" autocomplete="off"></label>
+<label>Пароль<input type="password" name="password" autocomplete="new-password" placeholder="{{if .D.Relay}}не менять{{end}}"></label><button class="plain">Сохранить</button></form></section></details>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="red" name="do" value="off" data-confirm="Выключить почту? Письма останутся, но новые приходить не будут.">Выключить почту</button></form>{{end}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-domain"}}{{template "p-top" .}}
+<section class="card"><h2>1. Имя сайта</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><label>Домен, который вы купили у регистратора<input name="domain" value="{{if .S.Typed}}{{.S.Typed}}{{else}}{{.D.Domain}}{{end}}" placeholder="moy-sait.ru" required></label>
+{{if .S.Typed}}<p class="hint">В настройках DNS и в почтовых программах этот домен пишут латиницей: <code>{{.D.Domain}}</code></p>{{end}}
+<button name="do" value="save">Сохранить</button>{{if .D.Domain}} <button class="red" name="do" value="remove" formnovalidate data-confirm="Отключить домен? Сайт будет открываться только по адресу компьютера, почта выключится.">Отключить домен</button>{{end}}</form></section>
+{{if .D.Domain}}<section class="card"><h2>2. Внешний адрес сервера</h2><form class="line" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="ip"><input name="ip" value="{{.S.PublicIP}}" placeholder="203.0.113.10" aria-label="Адрес IPv4"><button class="plain">Записать</button></form>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="ip"><button class="text">Узнать автоматически (спросим у OpenDNS)</button></form>
+{{if .D.NAT}}<p class="hint">Компьютер стоит за роутером. Чтобы сайт увидели снаружи, настройте в роутере проброс портов на этот компьютер: 80 → {{.D.HTTP}}, 443 → {{.D.HTTPS}}{{if .S.MailOn}}, для почты ещё 25, 465 и 993{{end}}. Если провайдер не даёт свой внешний адрес, понадобится сервер у хостинга.</p>{{end}}</section>
+<section class="card"><h2>3. Записи DNS</h2><p>Добавьте их там, где купили домен, в разделе «DNS» или «Управление зоной». Изменения расходятся по интернету от нескольких минут до суток.</p>
+<div class="scroll"><table class="dns"><tr><th>Тип</th><th>Имя</th><th>Значение</th>{{if .D.Checked}}<th>Сейчас</th>{{end}}</tr>{{range .D.Rows}}<tr><td>{{.Type}}</td><td><code>{{.Name}}</code></td><td><code>{{.Value}}</code> <button type="button" class="text" data-copy="{{.Value}}">Скопировать</button><br><small>{{.Why}}</small></td>
+{{if $.D.Checked}}<td>{{if eq .State "ok"}}<span class="good">есть</span>{{else if eq .State "diff"}}<span class="err">другое значение</span><br><small>{{.Found}}</small>{{else}}<span class="err">нет</span><br><small>{{.Found}}</small>{{end}}</td>{{end}}</tr>{{end}}</table></div>
+<div class="bar end"><a class="btn plain" href="/panel/domain?check=1">Проверить записи</a></div></section>
+<section class="card"><h2>4. HTTPS</h2>{{if .D.Secure}}<p class="good">Сертификат есть, действует до {{.D.Until}}. Продлевается сам.</p>{{else if .D.ACME}}<p>Сертификат запрошен, но ещё не получен.</p>{{if .D.Note}}<p class="bad">{{.D.Note}}</p>{{end}}{{else}}<p>Бесплатный сертификат выдаёт Let's Encrypt. Записи DNS к этому времени должны уже работать.</p>{{end}}
+{{if and (not .D.Secure) (ne .D.HTTP "80")}}<p class="hint">Сайт сейчас слушает порт {{.D.HTTP}}. Let's Encrypt проверяет сайт через порт 80: он должен вести сюда.</p>{{end}}
+{{if not .D.Secure}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><label>E-mail для важных сообщений о сертификате<input type="email" name="email" value="{{.D.Email}}"></label>
+{{if not .D.TOS}}<label class="check"><input type="checkbox" name="agree" value="1" required><span>Согласен с <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">условиями Let's Encrypt</a></span></label>{{end}}
+<button name="do" value="https">{{if .D.ACME}}Попробовать ещё раз{{else}}Включить HTTPS{{end}}</button></form>{{end}}</section>{{end}}
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-backup"}}{{template "p-top" .}}
+<section class="card"><p>{{if .D.Auto}}Бэкап делается сам каждую ночь, хранятся последние {{.D.Keep}}.{{else}}Автоматические бэкапы выключены в config.json.{{end}} В нём всё: страницы, картинки, база, письма, настройки и пароли.</p>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="do" value="create">Сделать бэкап сейчас</button></form>
+<p class="hint">Бэкапы лежат на этом же компьютере: <code>{{.D.Dir}}</code>. Время от времени скачивайте свежий и храните в другом месте. Никому его не отдавайте, внутри ключи сайта.</p></section>
+<section class="card">{{if .D.Rows}}<table><tr><th>Когда</th><th>Размер</th><th></th></tr>{{range .D.Rows}}<tr><td>{{.When}}<br><small>{{.Name}}</small></td><td>{{.Size}}</td><td class="acts"><a class="btn plain small" href="/panel/backup?get={{.Name}}">Скачать</a>
+<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="plain small" name="do" value="restore" data-confirm="Вернуть сайт к этому бэкапу? Нынешнее состояние сохранится отдельным бэкапом. После восстановления может понадобиться войти заново.">Восстановить</button> <button class="red small" name="do" value="delete" data-confirm="Удалить этот бэкап?">Удалить</button></form></td></tr>{{end}}</table>{{else}}<p>Бэкапов пока нет.</p>{{end}}</section>
+<section class="card"><h2>Перенести сайт с другого компьютера</h2><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="upload"><label>Файл бэкапа<input type="file" name="files" accept=".gz" required></label><button class="plain">Загрузить</button></form>
+<p class="hint">После загрузки он появится в списке, и его можно будет восстановить. Файл больше 250 МБ положите в папку бэкапов вручную.</p></section>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-settings"}}{{template "p-top" .}}
+<section class="card"><h2>Сайт</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="main">
+<label>Название<input name="name" value="{{.S.Name}}" maxlength="80" required></label><label>Описание одной фразой<input name="tagline" value="{{.S.Tagline}}" maxlength="200"></label>
+<label>Язык сайта<select name="lang">{{$l := .S.Lang}}<option value="ru">Русский</option><option value="uk"{{if eq $l "uk"}} selected{{end}}>Украинский</option><option value="be"{{if eq $l "be"}} selected{{end}}>Белорусский</option><option value="kk"{{if eq $l "kk"}} selected{{end}}>Казахский</option><option value="en"{{if eq $l "en"}} selected{{end}}>Английский</option><option value="de"{{if eq $l "de"}} selected{{end}}>Немецкий</option><option value="fr"{{if eq $l "fr"}} selected{{end}}>Французский</option><option value="es"{{if eq $l "es"}} selected{{end}}>Испанский</option></select></label>
+<label>Куда сообщать о заявках<input type="email" name="notify" value="{{.S.Notify}}"></label>
+<label class="check"><input type="checkbox" name="register" value="1"{{if .S.Register}} checked{{end}}> Посетители могут регистрироваться</label><button>Сохранить</button></form></section>
+<section class="card"><h2>Мой пароль</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="password"><input type="hidden" name="name" value="{{.User.Name}}">
+<label>Старый пароль<input type="password" name="old" autocomplete="current-password" required></label><label>Новый, от 10 символов<input type="password" name="password" minlength="10" autocomplete="new-password" required></label><button class="plain">Сменить</button></form></section>
+<section class="card"><h2>Готовый сайт вместо страниц панели</h2><p class="hint">Если сайт уже сделан в другой программе, загрузите его архивом zip с файлом index.html. Посетители увидят его, а страницы из панели останутся в запасе.</p>
+<form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="zip"><label>Архив zip<input type="file" name="files" accept=".zip" required></label><button class="plain">Загрузить и показать</button></form>
+<form class="bar end" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="mode">{{if eq .S.Mode "files"}}<span>Сейчас посетители видят загруженный сайт.</span><button class="plain" name="mode" value="cms">Вернуть страницы из панели</button>{{else if .D.HasFiles}}<span>Сейчас посетители видят страницы из панели.</span><button class="plain" name="mode" value="files">Показать загруженный сайт</button>{{end}}</form></section>
+<section class="card"><h2>Запуск вместе с компьютером</h2>{{if .D.CanAutostart}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="do" value="autostart"><p>{{if .D.Autostart}}Включён: сайт запускается, когда вы входите в систему.{{else}}Выключен: после перезагрузки сайт нужно запускать самому.{{end}}</p>
+<button class="plain" name="on" value="{{if .D.Autostart}}0{{else}}1{{end}}">{{if .D.Autostart}}Выключить{{else}}Включить{{end}}</button></form>
+{{else if .D.Root}}<p>На сервере сайт лучше запускать как службу. Закройте программу и выполните:</p><p><code>{{.D.Command}}</code></p>{{else}}<p>На этой системе автозапуск настраивается вручную.</p>{{end}}</section>
+<section class="card"><h2>Остановка</h2><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><p>{{if .D.Service}}Сайт работает как служба: после остановки система сразу запустит его снова.{{else}}Посетители перестанут видеть сайт, почта не будет приниматься, пока вы снова не откроете программу.{{end}}</p>
+<button class="red" name="do" value="stop" data-confirm="{{if .D.Service}}Перезапустить сайт?{{else}}Остановить сайт?{{end}}">{{if .D.Service}}Перезапустить сайт{{else}}Остановить сайт{{end}}</button></form></section>
+<p class="hint">Версия {{.D.Version}}. Папка сайта: <code>{{.D.Dir}}</code></p>
+{{template "p-bottom" .}}{{end}}
+
+{{define "p-stopped"}}{{template "p-top" .}}
+<section class="card"><p>{{if .D.Service}}Через несколько секунд сайт запустится снова.{{else}}Всё сохранено. Чтобы запустить сайт, откройте файл программы ещё раз.{{end}}</p></section>
+{{template "p-bottom" .}}{{end}}
+`
+
+// ============================================================================
+// ВНЕШНИЙ ВИД ПОЧТЫ
+// ============================================================================
+
+const mailTemplates = `
+{{define "m-top"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{.Title}} — {{.Addr}}</title><link rel="icon" href="/_/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/_/panel.css?v={{.Ver}}"><script src="/_/panel.js?v={{.Ver}}" defer></script></head><body>
+<aside><a class="logo" href="/mail">{{.Addr}}</a><a class="btn" href="/mail/new">Написать</a>
+<nav>{{range .Tabs}}<a href="/mail?f={{.Name}}"{{if .On}} class="on"{{end}}>{{.Title}}{{if .N}} <b>{{.N}}</b>{{end}}</a>{{end}}<a href="/mail/settings"{{if eq .Folder "settings"}} class="on"{{end}}>Настройки</a></nav>
+<div class="me"><a href="/" target="_blank">{{.S.Name}}</a><form method="post" action="/mail/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="text">Выйти</button></form></div></aside>
+<main><h1>{{.Title}}</h1>
+{{if .Ok}}<p class="ok">{{.Ok}}</p>{{end}}{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+{{end}}
+{{define "m-bottom"}}</main></body></html>
+{{end}}
+
+{{define "m-login"}}<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Вход в почту — {{.S.Name}}</title><link rel="icon" href="/_/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/_/panel.css?v={{.Ver}}"></head>
+<body class="solo"><div class="card"><h1>Почта {{.S.Domain}}</h1>{{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+<form method="post" action="/mail/login"><label>Адрес<input name="user" placeholder="info@{{.S.Domain}}" autocomplete="username" required autofocus></label>
+<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label><button>Войти</button></form>
+<p class="hint">Пароль от ящика задаёт владелец сайта.</p></div></body></html>
+{{end}}
+
+{{define "m-list"}}{{template "m-top" .}}
+<form class="bar" method="get" action="/mail"><input type="hidden" name="f" value="{{.Folder}}"><input name="q" value="{{.D.Q}}" placeholder="Найти: от кого, тема, начало письма"><button class="plain">Найти</button></form>
+<section class="card">{{if .D.Items}}<form method="post" action="/mail/act"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="f" value="{{.Folder}}">
+<div class="bar"><label class="check"><input type="checkbox" data-all> все</label>
+<button class="plain small" name="do" value="delete"{{if .D.Bin}} data-confirm="Удалить отмеченные письма насовсем?"{{end}}>Удалить</button>
+{{if .D.Bin}}<button class="plain small" name="do" value="inbox">Вернуть во входящие</button>{{else if not .D.Out}}<button class="plain small" name="do" value="spam">Это спам</button>{{end}}
+<button class="plain small" name="do" value="seen">Прочитано</button><button class="plain small" name="do" value="unseen">Не прочитано</button>
+<select name="to" aria-label="Папка">{{range .Tabs}}<option value="{{.Name}}">{{.Title}}</option>{{end}}</select><button class="plain small" name="do" value="move">Перенести</button>
+{{if .D.Bin}}<button class="red small push" name="do" value="empty" data-confirm="Удалить из этой папки все письма?">Очистить папку</button>{{end}}</div>
+<table>{{range .D.Items}}<tr{{if not .Seen}} class="new"{{end}}><td><input type="checkbox" name="id" value="{{.ID}}" aria-label="Отметить"></td>
+<td class="who">{{if $.D.Out}}{{.To}}{{else}}{{.From}}{{end}}</td>
+<td><a href="{{if .Draft}}/mail/new?d={{.ID}}{{else}}/mail/read?id={{.ID}}{{end}}">{{if .Subject}}{{.Subject}}{{else}}(без темы){{end}}</a>{{if .Flagged}} <span class="tag">важное</span>{{end}}{{if .Files}} <span class="tag">файлы</span>{{end}} <span class="snip">{{.Snippet}}</span></td>
+<td class="when">{{dt .Received}}</td></tr>{{end}}</table></form>
+<div class="bar end"><span class="hint">Писем: {{.D.Total}}</span>{{if .D.Newer}}<a href="{{.D.Newer}}">← Новее</a>{{end}}{{if .D.Older}}<a href="{{.D.Older}}">Раньше →</a>{{end}}</div>
+{{else}}<p>{{if .D.Q}}Ничего не нашлось.{{else}}Писем нет.{{end}}</p>{{end}}</section>
+{{if eq .Folder "Junk"}}<p class="hint">Письма из спама и корзины удаляются сами через 30 дней.</p>{{end}}
+<details><summary>Папки</summary><section class="card"><form class="line" method="post" action="/mail/folder"><input type="hidden" name="csrf" value="{{.CSRF}}"><input name="name" placeholder="Новая папка" maxlength="60" required><button class="plain">Создать</button></form>
+{{if .D.Own}}<form method="post" action="/mail/folder"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="name" value="{{.Folder}}"><button class="red small" name="do" value="delete" data-confirm="Удалить папку «{{.Folder}}»? Её письма попадут в корзину.">Удалить папку «{{.Folder}}»</button></form>{{end}}</section></details>
+{{template "m-bottom" .}}{{end}}
+
+{{define "m-read"}}{{template "m-top" .}}{{$it := .D.It}}
+<form class="bar" method="post" action="/mail/act"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="f" value="{{$it.Folder}}"><input type="hidden" name="id" value="{{$it.ID}}">
+<a class="btn" href="/mail/new?re={{$it.ID}}">Ответить</a><a class="btn plain" href="/mail/new?all={{$it.ID}}">Ответить всем</a><a class="btn plain" href="/mail/new?fw={{$it.ID}}">Переслать</a>
+<button class="plain" name="do" value="delete">Удалить</button>{{if eq $it.Folder "Junk"}}<button class="plain" name="do" value="inbox">Не спам</button>{{else if ne $it.Folder "Sent"}}<button class="plain" name="do" value="spam">Это спам</button>{{end}}
+<button class="plain" name="do" value="unseen">Не прочитано</button><button class="plain" name="do" value="flag">{{if $it.Flagged}}Не важное{{else}}Важное{{end}}</button><a class="push" href="/mail?f={{$it.Folder}}">К списку</a></form>
+{{if $it.Note}}<p class="bad">{{$it.Note}}</p>{{end}}
+<section class="card"><p><small>От:</small> {{$it.From}}<br><small>Кому:</small> {{.D.To}}{{if .D.Cc}}<br><small>Копия:</small> {{.D.Cc}}{{end}}<br><small>Когда:</small> {{dt $it.Date}}</p>
+{{if .D.Files}}<p>{{range .D.Files}}<a class="btn plain small" href="/mail/file?id={{$it.ID}}&amp;n={{.N}}">{{.Name}}, {{bytes64 .Size}}</a> {{end}}</p>{{end}}
+{{if .D.HTML}}{{if and .D.Remote (not .D.Pictures)}}<p class="hint">Картинки из интернета не загружены: по ним отправитель узнал бы, что письмо открыли. <a href="/mail/read?id={{$it.ID}}&amp;img=1">Показать</a></p>{{end}}
+<iframe class="letter" sandbox="allow-popups allow-popups-to-escape-sandbox" src="/mail/body?id={{$it.ID}}{{if .D.Pictures}}&amp;img=1{{end}}" title="Письмо"></iframe>
+{{else}}<div class="pre">{{.D.Text}}</div>{{end}}</section>
+{{template "m-bottom" .}}{{end}}
+
+{{define "m-new"}}{{template "m-top" .}}
+<section class="card"><form method="post" action="/mail/send" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="re" value="{{.D.Re}}"><input type="hidden" name="fw" value="{{.D.Fw}}"><input type="hidden" name="draft" value="{{.D.Draft}}">
+<label>Кому<input name="to" value="{{.D.To}}" placeholder="ivan@example.com, Мария <maria@example.com>"{{if not .D.To}} autofocus{{end}}></label>
+<details{{if or .D.Cc .D.Bcc}} open{{end}}><summary>Копия и скрытая копия</summary><label>Копия<input name="cc" value="{{.D.Cc}}"></label><label>Скрытая копия, другие получатели её не увидят<input name="bcc" value="{{.D.Bcc}}"></label></details>
+<label>Тема<input name="subject" value="{{.D.Subject}}" maxlength="300"></label>
+<label>Текст<textarea name="text" rows="16"{{if .D.To}} autofocus{{end}}>{{.D.Text}}</textarea></label>
+{{if .D.Files}}<p>{{range .D.Files}}<label class="check"><input type="checkbox" name="keep" value="{{.N}}" checked> {{.Name}}, {{bytes64 .Size}}</label>{{end}}</p>{{end}}
+<label>Приложить файлы, вместе до {{.D.Max}}<input type="file" name="files" multiple></label>
+<div class="bar end"><button>Отправить</button><button class="plain" name="save" value="1" formnovalidate>В черновики</button></div></form></section>
+{{template "m-bottom" .}}{{end}}
+
+{{define "m-settings"}}{{template "m-top" .}}
+<section class="card"><p>Писем: {{.D.Count}}, занято {{.D.Size}} из {{.D.Quota}}.</p><form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Ваше имя, его увидят получатели<input name="name" value="{{.D.Box.Name}}" maxlength="80"></label>
+<label>Подпись под письмами<textarea name="sign" rows="3" maxlength="2000">{{.D.Box.Sign}}</textarea></label>
+<label>Пересылать копии новых писем на адрес<input type="email" name="forward" value="{{.D.Box.Forward}}"></label>
+<label>Новый пароль, если хотите сменить<input type="password" name="password" minlength="10" autocomplete="new-password"></label>
+<label>Старый пароль, чтобы подтвердить смену<input type="password" name="old" autocomplete="current-password"></label><button>Сохранить</button></form></section>
+<section class="card"><h2>Телефон и почтовые программы</h2><p>Сервер: <code>{{.S.Domain}}</code>, имя: <code>{{.Addr}}</code>, пароль от ящика.</p><table>{{range .D.Ports}}{{if and .Port (or .IMAP .Submit)}}<tr><td>{{.Title}}</td><td>порт {{.Port}}</td></tr>{{end}}{{end}}</table></section>
+{{template "m-bottom" .}}{{end}}
+`
