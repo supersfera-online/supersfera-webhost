@@ -92,6 +92,13 @@ Backups (`webhost backup create`, `POST /api/v1/backups`) contain `config.json`,
 
 `mail send` needs `mail.enabled: true` and `mail.from`; the same is available as `POST /api/v1/mail/send` (Admin API, JSON: `to`, `subject`, `text` and/or `html`, optional `from`, `headers`).
 
+## Changes in 2.0.2
+
+- The admin dashboard at `/` opens without a token and asks for it in the browser; API routes and `/metrics` still require the Bearer token.
+- `POST /api/v1/backups` reports what the archive contains, including whether site files were included.
+- `webhost init -domain` prints a notice with a link to the Let's Encrypt Subscriber Agreement.
+- A `401` on a password-protected path is sent with `Cache-Control: private, no-store`.
+
 ## Changes in 2.0.1
 
 - Security: `auth.enabled` with an empty user list answers `401`; password checks treat `\` as a path separator on static and SPA sites; authorised responses on protected paths use `Cache-Control: private, no-store` and `Vary: Authorization`.

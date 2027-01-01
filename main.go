@@ -145,7 +145,7 @@ import (
 
 const (
 	appName = "webhost"
-	version = "2.0.1"
+	version = "2.0.2"
 )
 
 // ============================================================================
@@ -233,7 +233,7 @@ type MailConfig struct {
 	TimeoutSec int `json:"timeout_sec,omitempty"`
 }
 
-// BackupConfig: scheduled full backups.
+// BackupConfig: scheduled backups.
 type BackupConfig struct {
 	Enabled bool   `json:"enabled"`
 	Dir     string `json:"dir,omitempty"`  // where to store; empty: <data dir>/backups
@@ -3874,11 +3874,12 @@ func (p *upstreamPool) startHealthChecks(ctx context.Context, m *Metrics, lg *Lo
 
 type respWriter struct {
 	http.ResponseWriter
-	status   int
-	size     int64
-	wrote    bool
-	upstream string
-	authOK   bool // successful site password check; final headers are applied in WriteHeader
+	status        int
+	size          int64
+	wrote         bool
+	upstream      string
+	authOK        bool // successful site password check; final headers are applied in WriteHeader
+	authProtected bool // request matched a password-protected path, including a 401
 }
 
 func (w *respWriter) WriteHeader(code int) {
@@ -3895,8 +3896,8 @@ func (w *respWriter) WriteHeader(code int) {
 	w.status = code
 	// Apply after the handler and gzip/CORS have set Vary, so Authorization is
 	// added to Accept-Encoding, Origin, Cookie, ... rather than replacing them.
-	// serveError writes "no-store"; a protected 404 still has to be private.
-	if w.authOK {
+	// serveError writes "no-store"; a protected 401 or 404 still has to be private.
+	if w.authOK || w.authProtected {
 		setProtectedCacheHeaders(w.Header())
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -4302,6 +4303,14 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 		if !protected {
 			next.ServeHTTP(w, r)
 			return
+		}
+		// Mark the path before the password check so a 401 also ends up
+		// private, no-store. serveError writes "no-store"; WriteHeader
+		// replaces it after the error page has set its headers.
+		if rw, ok := w.(*respWriter); ok {
+			rw.authProtected = true
+		} else {
+			setProtectedCacheHeaders(w.Header())
 		}
 		user, pass, ok := r.BasicAuth()
 		if ok {
@@ -6597,7 +6606,10 @@ func (s *Server) adminHandler() http.Handler {
 		writeJSON(w, http.StatusOK, s.sup.snapshot())
 	}))
 	mux.HandleFunc("POST /api/v1/processes/{name}/restart", s.requireToken(s.handleProcessAction))
-	mux.HandleFunc("GET /{$}", s.requireToken(s.handleDashboard))
+	// The HTML shell of the panel holds no data and needs no token, so a plain
+	// browser can open it; it asks for the token and sends it as a Bearer
+	// header to /api/v1/*. Every API route and /metrics stay token-only.
+	mux.HandleFunc("GET /{$}", s.handleDashboard)
 	// Anything the mux cannot route (unknown path → 404, wrong method → 405
 	// with Allow) still needs the token first, so the API layout stays private.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6765,8 +6777,18 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		s.log.Infof("backup created via Admin API: %s", file)
-		writeJSON(w, http.StatusOK, map[string]string{"name": filepath.Base(file), "file": file})
+		withSites := s.getConfig().Backup.IncludeSites
+		contents := "config, certificates and database"
+		if withSites {
+			contents += ", site files"
+		} else {
+			contents += "; site files are NOT included (set backup.include_sites to true to include them)"
+		}
+		s.log.Infof("backup created via Admin API: %s (%s)", file, contents)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name": filepath.Base(file), "file": file,
+			"with_sites": withSites, "contents": contents,
+		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
 	}
@@ -7438,52 +7460,103 @@ func pruneReleases(rels string, keep int) {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	cfg := s.getConfig()
-	state := s.getState()
-	var b bytes.Buffer
-	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+	// Static shell only: no version, no site list, no paths, no token. The
+	// data is loaded by the script below from /api/v1/status, which needs the
+	// Bearer token. The token lives in sessionStorage of this tab only and is
+	// sent only in the Authorization header (no cookie, no query string).
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	_, _ = w.Write([]byte(dashboardHTML))
+}
+
+const dashboardHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>webhost — panel</title>
 <style>body{font:14px/1.6 system-ui,sans-serif;margin:0;background:#0b1020;color:#e5e7eb}
 .wrap{max-width:1000px;margin:0 auto;padding:32px 16px}h1{font-size:22px}
 table{width:100%;border-collapse:collapse;margin:16px 0;background:#111827;border-radius:8px;overflow:hidden}
 th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #1f2937;font-size:13px}
 th{background:#1f2937;color:#9ca3af;font-weight:600}
-.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}</style>
-</head><body><div class="wrap"><h1>webhost — control panel</h1>`)
-	fmt.Fprintf(&b, `<p class="muted">version %s · uptime %s · in-flight requests: %d · goroutines: %d</p>`,
-		version, time.Since(s.startedAt).Truncate(time.Second), s.metrics.inFlight.Load(), runtime.NumGoroutine())
-	b.WriteString(`<table><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr>`)
-	for _, rs := range state.sites {
-		src := rs.root
-		if rs.cfg.Type == "proxy" {
-			src = strings.Join(rs.cfg.Upstreams, ", ")
-		} else if rs.cfg.Type == "redirect" {
-			src = rs.cfg.RedirectTo
-		}
-		status := `<span class="ok">active</span>`
-		if atomic.LoadInt32(&rs.maintenance) == 1 {
-			status = `<span class="bad">maintenance</span>`
-		}
-		if rs.pool != nil {
-			up, total := 0, len(rs.pool.ups)
-			for _, u := range rs.pool.ups {
-				if u.isHealthy() {
-					up++
-				}
-			}
-			status += fmt.Sprintf(` <span class="muted">(backends %d/%d)</span>`, up, total)
-		}
-		fmt.Fprintf(&b, `<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>`,
-			htmlEscape(rs.cfg.Name), htmlEscape(rs.cfg.Type), htmlEscape(strings.Join(rs.cfg.Domains, ", ")),
-			htmlEscape(src), status)
-	}
-	b.WriteString(`</table>`)
-	fmt.Fprintf(&b, `<p class="muted">config: <code>%s</code> · data: <code>%s</code> · metrics: <a style="color:#60a5fa" href="/metrics">/metrics</a> (Bearer)</p>`,
-		htmlEscape(s.cfgPath), htmlEscape(cfg.DataDir))
-	b.WriteString(`</div></body></html>`)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(b.Bytes())
-}
+.ok{color:#34d399}.bad{color:#f87171}.muted{color:#9ca3af}code{background:#1f2937;padding:2px 6px;border-radius:4px}
+input{background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 8px;min-width:320px}
+button{background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:4px;padding:6px 12px;cursor:pointer}</style>
+</head><body><div class="wrap"><h1>webhost — control panel</h1>
+<form id="login"><label>Admin token: <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+<button type="submit">Open</button> <span id="msg" class="bad"></span></form>
+<div id="panel" hidden><p id="info" class="muted"></p>
+<table><thead><tr><th>Site</th><th>Type</th><th>Domains</th><th>Source</th><th>Status</th></tr></thead><tbody id="sites"></tbody></table>
+<p class="muted" id="paths"></p><p><button id="logout" type="button">Forget token</button></p></div>
+</div>
+<script>
+(function () {
+  var KEY = 'webhost.admin.token';
+  var login = document.getElementById('login'), panel = document.getElementById('panel');
+  var msg = document.getElementById('msg'), input = document.getElementById('token');
+  function saved() { try { return sessionStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function save(t) { try { if (t) { sessionStorage.setItem(KEY, t); } else { sessionStorage.removeItem(KEY); } } catch (e) {} }
+  function cell(row, text, tag) {
+    var td = document.createElement('td'), el = document.createElement(tag || 'span');
+    el.textContent = text; td.appendChild(el); row.appendChild(td); return el;
+  }
+  function show(st) {
+    document.getElementById('info').textContent = 'version ' + st.version + ' · uptime ' + st.uptime_sec +
+      ' s · in-flight requests: ' + st.in_flight + ' · goroutines: ' + st.goroutines;
+    var body = document.getElementById('sites');
+    body.textContent = '';
+    (st.sites || []).forEach(function (s) {
+      var row = document.createElement('tr');
+      var name = cell(row, s.name, 'b');
+      cell(row, s.type);
+      cell(row, (s.domains || []).join(', '));
+      var src = s.root || '';
+      if (s.type === 'proxy') { src = (s.upstreams || []).map(function (u) { return u.url; }).join(', '); }
+      cell(row, src, 'code');
+      var status = s.disabled ? 'disabled' : (s.maintenance ? 'maintenance' : 'active');
+      var el = cell(row, status);
+      el.className = (s.disabled || s.maintenance) ? 'bad' : 'ok';
+      if (s.upstreams && s.upstreams.length) {
+        var up = s.upstreams.filter(function (u) { return u.healthy; }).length;
+        var m = cell(row, ' (backends ' + up + '/' + s.upstreams.length + ')');
+        m.className = 'muted';
+      }
+      body.appendChild(row);
+    });
+    document.getElementById('paths').textContent = 'config: ' + (st.config || '') + ' · data: ' + (st.data_dir || '');
+    login.hidden = true; panel.hidden = false;
+  }
+  function load(t) {
+    msg.textContent = '';
+    fetch('/api/v1/status', { headers: { 'Authorization': 'Bearer ' + t }, credentials: 'omit', cache: 'no-store' })
+      .then(function (resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          save(''); login.hidden = false; panel.hidden = true;
+          msg.textContent = 'Invalid token';
+          return null;
+        }
+        if (!resp.ok) { msg.textContent = 'Error ' + resp.status; return null; }
+        return resp.json();
+      })
+      .then(function (st) { if (st) { save(t); show(st); } })
+      .catch(function () { msg.textContent = 'Request failed'; });
+  }
+  login.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var t = input.value.trim();
+    input.value = '';
+    if (t) { load(t); }
+  });
+  document.getElementById('logout').addEventListener('click', function () {
+    save(''); panel.hidden = true; login.hidden = false;
+  });
+  var t = saved();
+  if (t) { load(t); }
+})();
+</script>
+</body></html>`
 
 // ============================================================================
 // CLI
@@ -7789,6 +7862,16 @@ func cmdInit(args []string) error {
 	fmt.Printf("  Admin token  : %s\n", cfg.Admin.Token)
 	fmt.Printf("  Local CA     : %s\n\n", filepath.Join(dataDir, "certs", "ca.crt"))
 	fmt.Printf("  Start: webhost run -config %s\n\n", cfgPath)
+	if *domain != "" {
+		// Running init -domain is taken as the operator's choice to use
+		// Let's Encrypt, so agree_tos stays true and the setup keeps working;
+		// but the agreement is now stated explicitly, with how to undo it.
+		fmt.Printf("  NOTICE: Let's Encrypt is enabled for %s, and 'acme.agree_tos' was set to true in\n", *domain)
+		fmt.Printf("          %s. By using Let's Encrypt you agree to its Subscriber Agreement:\n", cfgPath)
+		fmt.Printf("          https://letsencrypt.org/repository/\n")
+		fmt.Printf("          If you do not agree, set 'agree_tos': false under 'acme' in the config;\n")
+		fmt.Printf("          certificates will then not be requested.\n\n")
+	}
 	return nil
 }
 
@@ -11111,7 +11194,7 @@ func (s *Server) backupDir() string {
 	return filepath.Join(cfg.DataDir, "backups")
 }
 
-// makeBackup creates a full backup and returns the path to the archive.
+// makeBackup creates a backup archive and returns the path to it.
 func (s *Server) makeBackup() (string, error) {
 	cfg := s.getConfig()
 	dir := s.backupDir()
