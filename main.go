@@ -145,7 +145,7 @@ import (
 
 const (
 	appName = "webhost"
-	version = "2.0.0"
+	version = "2.0.1"
 )
 
 // ============================================================================
@@ -3632,6 +3632,7 @@ const (
 	ctxAttempt   ctxKey = "proxy_attempt"
 	ctxUpstream  ctxKey = "upstream"
 	ctxScheme    ctxKey = "scheme"
+	ctxAuthOK    ctxKey = "auth_ok"
 )
 
 type proxyAttempt struct {
@@ -3745,6 +3746,11 @@ func newUpstreamPool(site *SiteConfig, lg *Logger) (*upstreamPool, error) {
 			},
 			ModifyResponse: func(resp *http.Response) error {
 				resp.Header.Del("X-Powered-By")
+				if resp.Request != nil {
+					if ok, _ := resp.Request.Context().Value(ctxAuthOK).(bool); ok {
+						setProtectedCacheHeaders(resp.Header)
+					}
+				}
 				return nil
 			},
 			FlushInterval: 200 * time.Millisecond,
@@ -3872,6 +3878,7 @@ type respWriter struct {
 	size     int64
 	wrote    bool
 	upstream string
+	authOK   bool // successful site password check; final headers are applied in WriteHeader
 }
 
 func (w *respWriter) WriteHeader(code int) {
@@ -3886,6 +3893,12 @@ func (w *respWriter) WriteHeader(code int) {
 	}
 	w.wrote = true
 	w.status = code
+	// Apply after the handler and gzip/CORS have set Vary, so Authorization is
+	// added to Accept-Encoding, Origin, Cookie, ... rather than replacing them.
+	// serveError writes "no-store"; a protected 404 still has to be private.
+	if w.authOK {
+		setProtectedCacheHeaders(w.Header())
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -4249,7 +4262,7 @@ func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
 
 func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 	a := rs.cfg.Auth
-	if !a.Enabled || len(a.Users) == 0 {
+	if !a.Enabled {
 		return next
 	}
 	split := ""
@@ -4263,13 +4276,15 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 		protected := len(rs.authPaths) == 0
 		// Compare the cleaned path in lower case: otherwise "/./admin",
 		// "//admin" or "/ADMIN" (on a case-insensitive file system) bypass the protection.
-		cleanPath := strings.ToLower(path.Clean("/" + r.URL.Path))
+		// Treat "\" as "/" on every OS: some clients and the Windows file APIs
+		// accept it as a separator, so "/\admin" must match the "/admin" prefix.
+		cleanPath := strings.ToLower(path.Clean("/" + strings.ReplaceAll(r.URL.Path, "\\", "/")))
 		candidates := authCandidatePaths(cleanPath, split)
+		if len(rs.authPaths) > 0 && hasEncodedPathSeparator(r.URL.Path) {
+			rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
+			return
+		}
 		if upstreamCheck {
-			if hasEncodedPathSeparator(r.URL.Path) {
-				rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
-				return
-			}
 			candidates = append(candidates, upstreamAuthPath(r.URL.Path))
 		}
 		for _, candidate := range candidates {
@@ -4295,8 +4310,12 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 				hash = dummyPasswordHash() // equalise timing: no user enumeration
 			}
 			if basicAuthVerifier().verify(r.Context(), user, pass, hash) && found {
-				w.Header().Set("Cache-Control", "private, no-cache")
-				next.ServeHTTP(w, r)
+				if rw, ok := w.(*respWriter); ok {
+					rw.authOK = true
+				} else {
+					setProtectedCacheHeaders(w.Header())
+				}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuthOK, true)))
 				return
 			}
 		}
@@ -4330,6 +4349,30 @@ func hasEncodedPathSeparator(p string) bool {
 		}
 	}
 	return false
+}
+
+// setProtectedCacheHeaders marks a password-protected response uncacheable by
+// shared caches. A proxy backend may send its own Cache-Control; that value
+// is replaced so a protected body is not stored as public.
+func setProtectedCacheHeaders(h http.Header) {
+	h.Set("Cache-Control", "private, no-store")
+	var parts []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		for _, p := range strings.Split(v, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" || seen[strings.ToLower(p)] {
+				continue
+			}
+			seen[strings.ToLower(p)] = true
+			parts = append(parts, p)
+		}
+	}
+	for _, v := range h.Values("Vary") {
+		add(v)
+	}
+	add("Authorization")
+	h.Set("Vary", strings.Join(parts, ", "))
 }
 
 // authCandidatePaths lists the paths auth.paths must be matched against. On a
@@ -4718,7 +4761,9 @@ func (rs *runtimeSite) serveStatic(w http.ResponseWriter, r *http.Request) {
 			index, ierr := resolveUnderRoot(rs.root, "index.html")
 			if ierr == nil && ensureNoSymlinkComponents(mustEvalRoot(rs.root), index) == nil {
 				if ist, ierr := os.Lstat(index); ierr == nil && ist.Mode()&os.ModeSymlink == 0 && ist.Mode().IsRegular() {
-					w.Header().Set("Cache-Control", "no-cache")
+					if w.Header().Get("Cache-Control") == "" {
+						w.Header().Set("Cache-Control", "no-cache")
+					}
 					rs.serveFile(w, r, index, ist)
 					return
 				}
@@ -5173,6 +5218,10 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil {
 		listen = rs.srv.httpAddr
 	}
+	if maxBody := rs.srv.getConfig().Limits.MaxBodyBytesMB << 20; maxBody > 0 && r.ContentLength > maxBody {
+		rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
+		return
+	}
 	if r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
 		// Chunked request: PHP reads exactly CONTENT_LENGTH bytes, so spool it
 		// (already bounded by limits.max_body_bytes_mb via MaxBytesReader).
@@ -5193,6 +5242,12 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 	params := fcgiParamsFor(r, scriptFile, scriptName, pathInfo, rs.root, cfg.Params, listen)
 	if err := serveFastCGI(w, r, cfg.Address, params, time.Duration(cfg.TimeoutSec)*time.Second); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			if !responseStarted(w) {
+				rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
+			}
+			return
+		}
 		rs.srv.log.Errorf("site %s: fastcgi: %v", rs.cfg.Name, err)
 		if !responseStarted(w) {
 			rs.serveError(w, r, http.StatusBadGateway, "Application handler error")
@@ -5532,7 +5587,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.metrics.observe(siteName, r.Method, rw.status, rw.size, r.ContentLength, dur)
 	}()
 
-	if runtime.GOOS == "windows" && rs != nil && rs.cfg.Type != "proxy" && strings.ContainsAny(r.URL.Path, "\\:") {
+	if runtime.GOOS == "windows" && rs != nil && rs.cfg.Type != "proxy" && strings.Contains(r.URL.Path, ":") {
 		http.Error(rw, "400 Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -11440,6 +11495,12 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 		}
 	}
 	certDir := filepath.Join(cfg.DataDir, "certs")
+	var certRoot *os.Root
+	defer func() {
+		if certRoot != nil {
+			_ = certRoot.Close()
+		}
+	}()
 
 	report := map[string]any{}
 	var skipped []string
@@ -11533,13 +11594,31 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			files++
 
 		case strings.HasPrefix(name, "certs/"):
-			dst, err := safeJoin(certDir, strings.TrimPrefix(name, "certs/"))
-			if err != nil {
+			rel := strings.TrimPrefix(name, "certs/")
+			if _, err := safeJoin(certDir, rel); err != nil {
+				skipped = append(skipped, name)
+				continue
+			}
+			if certRoot == nil {
+				if err := os.MkdirAll(certDir, 0o700); err != nil {
+					return report, err
+				}
+				root, err := os.OpenRoot(certDir)
+				if err != nil {
+					return report, err
+				}
+				certRoot = root
+			}
+			relPath := filepath.FromSlash(rel)
+			// Writes stay inside certs/: a pre-existing symlink must not
+			// redirect a restored file outside the directory (or onto another
+			// name inside it).
+			if relPath == "." || rootPathHasSymlink(certRoot, relPath) {
 				skipped = append(skipped, name)
 				continue
 			}
 			// Certificates and keys stay private whatever the archive says.
-			if err := writeStreamAtomic(dst, tr, 0o600); err != nil {
+			if err := writeStreamInRoot(certRoot, relPath, tr, 0o600); err != nil {
 				return report, err
 			}
 			files++
@@ -11583,7 +11662,7 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			// through a symlink that already exists in it.
 			switch hdr.Typeflag {
 			case tar.TypeDir:
-				if err := st.rootDir.MkdirAll(relPath, fs.FileMode(hdr.Mode)&0o777|0o700); err != nil {
+				if err := st.rootDir.MkdirAll(relPath, fs.FileMode(hdr.Mode)&0o777&^0o022|0o700); err != nil {
 					return report, err
 				}
 			case tar.TypeSymlink:
@@ -11707,6 +11786,34 @@ func createRestoredLinks(links []pendingLink) (made int, skipped []string) {
 		created = kept
 	}
 	return len(created), skipped
+}
+
+// rootPathHasSymlink reports whether any existing component of rel under root
+// is a symlink. A missing component is fine: MkdirAll will create a real directory.
+func rootPathHasSymlink(root *os.Root, rel string) bool {
+	rel = filepath.Clean(rel)
+	if rel == "." || rel == "" {
+		return false
+	}
+	cur := ""
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur += string(os.PathSeparator) + part
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // writeStreamInRoot is writeStreamAtomic confined to an os.Root: the file is

@@ -92,6 +92,12 @@ Backups (`webhost backup create`, `POST /api/v1/backups`) contain `config.json`,
 
 `mail send` needs `mail.enabled: true` and `mail.from`; the same is available as `POST /api/v1/mail/send` (Admin API, JSON: `to`, `subject`, `text` and/or `html`, optional `from`, `headers`).
 
+## Changes in 2.0.1
+
+- Security: `auth.enabled` with an empty user list answers `401`; password checks treat `\` as a path separator on static and SPA sites; authorised responses on protected paths use `Cache-Control: private, no-store` and `Vary: Authorization`.
+- Restore: files under `certs/` are not written through a symlink, and restored directories are not group- or world-writable.
+- FastCGI: a request body over the limit gets `413` instead of hanging and returning `502`.
+
 ## Changes in 1.2.3
 
 - Building from source needs Go 1.26+.
