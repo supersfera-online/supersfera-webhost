@@ -3632,6 +3632,7 @@ const (
 	ctxAttempt   ctxKey = "proxy_attempt"
 	ctxUpstream  ctxKey = "upstream"
 	ctxScheme    ctxKey = "scheme"
+	ctxAuthOK    ctxKey = "auth_ok"
 )
 
 type proxyAttempt struct {
@@ -3745,6 +3746,11 @@ func newUpstreamPool(site *SiteConfig, lg *Logger) (*upstreamPool, error) {
 			},
 			ModifyResponse: func(resp *http.Response) error {
 				resp.Header.Del("X-Powered-By")
+				if resp.Request != nil {
+					if ok, _ := resp.Request.Context().Value(ctxAuthOK).(bool); ok {
+						setProtectedCacheHeaders(resp.Header)
+					}
+				}
 				return nil
 			},
 			FlushInterval: 200 * time.Millisecond,
@@ -4297,7 +4303,8 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 				hash = dummyPasswordHash() // equalise timing: no user enumeration
 			}
 			if basicAuthVerifier().verify(r.Context(), user, pass, hash) && found {
-				next.ServeHTTP(&authOKWriter{ResponseWriter: w}, r)
+				setProtectedCacheHeaders(w.Header())
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuthOK, true)))
 				return
 			}
 		}
@@ -4333,16 +4340,10 @@ func hasEncodedPathSeparator(p string) bool {
 	return false
 }
 
-// authOKWriter forces cache headers on a successfully authenticated response.
-// Handlers (static Cache-Control, a proxy backend) would otherwise replace
-// them, and a shared cache could then store a password-protected body.
-type authOKWriter struct {
-	http.ResponseWriter
-	wrote bool
-}
-
-func (w *authOKWriter) apply() {
-	h := w.Header()
+// setProtectedCacheHeaders marks a password-protected response uncacheable by
+// shared caches. A proxy backend may send its own Cache-Control; that value
+// is replaced so a protected body is not stored as public.
+func setProtectedCacheHeaders(h http.Header) {
 	h.Set("Cache-Control", "private, no-store")
 	vary := h.Get("Vary")
 	if vary == "" {
@@ -4356,40 +4357,6 @@ func (w *authOKWriter) apply() {
 	}
 	h.Set("Vary", vary+", Authorization")
 }
-
-func (w *authOKWriter) WriteHeader(code int) {
-	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
-		w.ResponseWriter.WriteHeader(code)
-		return
-	}
-	if !w.wrote {
-		w.apply()
-		w.wrote = true
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *authOKWriter) Write(b []byte) (int, error) {
-	if !w.wrote {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(b)
-}
-
-func (w *authOKWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *authOKWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, errors.New("hijack is not supported")
-}
-
-func (w *authOKWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // authCandidatePaths lists the paths auth.paths must be matched against. On a
 // FastCGI site "/index.php/admin" runs index.php with PATH_INFO "/admin", and
@@ -4777,7 +4744,9 @@ func (rs *runtimeSite) serveStatic(w http.ResponseWriter, r *http.Request) {
 			index, ierr := resolveUnderRoot(rs.root, "index.html")
 			if ierr == nil && ensureNoSymlinkComponents(mustEvalRoot(rs.root), index) == nil {
 				if ist, ierr := os.Lstat(index); ierr == nil && ist.Mode()&os.ModeSymlink == 0 && ist.Mode().IsRegular() {
-					w.Header().Set("Cache-Control", "no-cache")
+					if w.Header().Get("Cache-Control") == "" {
+						w.Header().Set("Cache-Control", "no-cache")
+					}
 					rs.serveFile(w, r, index, ist)
 					return
 				}
