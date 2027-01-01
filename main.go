@@ -3878,6 +3878,7 @@ type respWriter struct {
 	size     int64
 	wrote    bool
 	upstream string
+	authOK   bool // successful site password check; final headers are applied in WriteHeader
 }
 
 func (w *respWriter) WriteHeader(code int) {
@@ -3892,6 +3893,12 @@ func (w *respWriter) WriteHeader(code int) {
 	}
 	w.wrote = true
 	w.status = code
+	// Apply after the handler and gzip/CORS have set Vary, so Authorization is
+	// added to Accept-Encoding, Origin, Cookie, ... rather than replacing them.
+	// serveError writes "no-store"; a protected 404 still has to be private.
+	if w.authOK {
+		setProtectedCacheHeaders(w.Header())
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -4303,7 +4310,11 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 				hash = dummyPasswordHash() // equalise timing: no user enumeration
 			}
 			if basicAuthVerifier().verify(r.Context(), user, pass, hash) && found {
-				setProtectedCacheHeaders(w.Header())
+				if rw, ok := w.(*respWriter); ok {
+					rw.authOK = true
+				} else {
+					setProtectedCacheHeaders(w.Header())
+				}
 				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuthOK, true)))
 				return
 			}
@@ -4345,17 +4356,23 @@ func hasEncodedPathSeparator(p string) bool {
 // is replaced so a protected body is not stored as public.
 func setProtectedCacheHeaders(h http.Header) {
 	h.Set("Cache-Control", "private, no-store")
-	vary := h.Get("Vary")
-	if vary == "" {
-		h.Set("Vary", "Authorization")
-		return
-	}
-	for _, p := range strings.Split(vary, ",") {
-		if strings.EqualFold(strings.TrimSpace(p), "Authorization") {
-			return
+	var parts []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		for _, p := range strings.Split(v, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" || seen[strings.ToLower(p)] {
+				continue
+			}
+			seen[strings.ToLower(p)] = true
+			parts = append(parts, p)
 		}
 	}
-	h.Set("Vary", vary+", Authorization")
+	for _, v := range h.Values("Vary") {
+		add(v)
+	}
+	add("Authorization")
+	h.Set("Vary", strings.Join(parts, ", "))
 }
 
 // authCandidatePaths lists the paths auth.paths must be matched against. On a
