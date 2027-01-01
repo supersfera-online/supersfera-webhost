@@ -145,7 +145,7 @@ import (
 
 const (
 	appName = "webhost"
-	version = "2.0.0"
+	version = "2.0.1"
 )
 
 // ============================================================================
@@ -4249,7 +4249,7 @@ func (rs *runtimeSite) withACL(next http.Handler) http.Handler {
 
 func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 	a := rs.cfg.Auth
-	if !a.Enabled || len(a.Users) == 0 {
+	if !a.Enabled {
 		return next
 	}
 	split := ""
@@ -4263,13 +4263,15 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 		protected := len(rs.authPaths) == 0
 		// Compare the cleaned path in lower case: otherwise "/./admin",
 		// "//admin" or "/ADMIN" (on a case-insensitive file system) bypass the protection.
-		cleanPath := strings.ToLower(path.Clean("/" + r.URL.Path))
+		// Treat "\" as "/" on every OS: some clients and the Windows file APIs
+		// accept it as a separator, so "/\admin" must match the "/admin" prefix.
+		cleanPath := strings.ToLower(path.Clean("/" + strings.ReplaceAll(r.URL.Path, "\\", "/")))
 		candidates := authCandidatePaths(cleanPath, split)
+		if len(rs.authPaths) > 0 && hasEncodedPathSeparator(r.URL.Path) {
+			rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
+			return
+		}
 		if upstreamCheck {
-			if hasEncodedPathSeparator(r.URL.Path) {
-				rs.serveError(w, r, http.StatusBadRequest, "Bad request path")
-				return
-			}
 			candidates = append(candidates, upstreamAuthPath(r.URL.Path))
 		}
 		for _, candidate := range candidates {
@@ -4295,8 +4297,7 @@ func (rs *runtimeSite) withAuth(next http.Handler) http.Handler {
 				hash = dummyPasswordHash() // equalise timing: no user enumeration
 			}
 			if basicAuthVerifier().verify(r.Context(), user, pass, hash) && found {
-				w.Header().Set("Cache-Control", "private, no-cache")
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(&authOKWriter{ResponseWriter: w}, r)
 				return
 			}
 		}
@@ -4331,6 +4332,64 @@ func hasEncodedPathSeparator(p string) bool {
 	}
 	return false
 }
+
+// authOKWriter forces cache headers on a successfully authenticated response.
+// Handlers (static Cache-Control, a proxy backend) would otherwise replace
+// them, and a shared cache could then store a password-protected body.
+type authOKWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *authOKWriter) apply() {
+	h := w.Header()
+	h.Set("Cache-Control", "private, no-store")
+	vary := h.Get("Vary")
+	if vary == "" {
+		h.Set("Vary", "Authorization")
+		return
+	}
+	for _, p := range strings.Split(vary, ",") {
+		if strings.EqualFold(strings.TrimSpace(p), "Authorization") {
+			return
+		}
+	}
+	h.Set("Vary", vary+", Authorization")
+}
+
+func (w *authOKWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !w.wrote {
+		w.apply()
+		w.wrote = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *authOKWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *authOKWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *authOKWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack is not supported")
+}
+
+func (w *authOKWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // authCandidatePaths lists the paths auth.paths must be matched against. On a
 // FastCGI site "/index.php/admin" runs index.php with PATH_INFO "/admin", and
@@ -5173,6 +5232,10 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil {
 		listen = rs.srv.httpAddr
 	}
+	if maxBody := rs.srv.getConfig().Limits.MaxBodyBytesMB << 20; maxBody > 0 && r.ContentLength > maxBody {
+		rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
+		return
+	}
 	if r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
 		// Chunked request: PHP reads exactly CONTENT_LENGTH bytes, so spool it
 		// (already bounded by limits.max_body_bytes_mb via MaxBytesReader).
@@ -5193,6 +5256,12 @@ func (rs *runtimeSite) serveFCGI(w http.ResponseWriter, r *http.Request) {
 	}
 	params := fcgiParamsFor(r, scriptFile, scriptName, pathInfo, rs.root, cfg.Params, listen)
 	if err := serveFastCGI(w, r, cfg.Address, params, time.Duration(cfg.TimeoutSec)*time.Second); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			if !responseStarted(w) {
+				rs.serveError(w, r, http.StatusRequestEntityTooLarge, "Request body too large")
+			}
+			return
+		}
 		rs.srv.log.Errorf("site %s: fastcgi: %v", rs.cfg.Name, err)
 		if !responseStarted(w) {
 			rs.serveError(w, r, http.StatusBadGateway, "Application handler error")
@@ -5532,7 +5601,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.metrics.observe(siteName, r.Method, rw.status, rw.size, r.ContentLength, dur)
 	}()
 
-	if runtime.GOOS == "windows" && rs != nil && rs.cfg.Type != "proxy" && strings.ContainsAny(r.URL.Path, "\\:") {
+	if runtime.GOOS == "windows" && rs != nil && rs.cfg.Type != "proxy" && strings.Contains(r.URL.Path, ":") {
 		http.Error(rw, "400 Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -11440,6 +11509,12 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 		}
 	}
 	certDir := filepath.Join(cfg.DataDir, "certs")
+	var certRoot *os.Root
+	defer func() {
+		if certRoot != nil {
+			_ = certRoot.Close()
+		}
+	}()
 
 	report := map[string]any{}
 	var skipped []string
@@ -11533,13 +11608,31 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			files++
 
 		case strings.HasPrefix(name, "certs/"):
-			dst, err := safeJoin(certDir, strings.TrimPrefix(name, "certs/"))
-			if err != nil {
+			rel := strings.TrimPrefix(name, "certs/")
+			if _, err := safeJoin(certDir, rel); err != nil {
+				skipped = append(skipped, name)
+				continue
+			}
+			if certRoot == nil {
+				if err := os.MkdirAll(certDir, 0o700); err != nil {
+					return report, err
+				}
+				root, err := os.OpenRoot(certDir)
+				if err != nil {
+					return report, err
+				}
+				certRoot = root
+			}
+			relPath := filepath.FromSlash(rel)
+			// Writes stay inside certs/: a pre-existing symlink must not
+			// redirect a restored file outside the directory (or onto another
+			// name inside it).
+			if relPath == "." || rootPathHasSymlink(certRoot, relPath) {
 				skipped = append(skipped, name)
 				continue
 			}
 			// Certificates and keys stay private whatever the archive says.
-			if err := writeStreamAtomic(dst, tr, 0o600); err != nil {
+			if err := writeStreamInRoot(certRoot, relPath, tr, 0o600); err != nil {
 				return report, err
 			}
 			files++
@@ -11583,7 +11676,7 @@ func (s *Server) restoreBackup(archive string, withSites bool) (map[string]any, 
 			// through a symlink that already exists in it.
 			switch hdr.Typeflag {
 			case tar.TypeDir:
-				if err := st.rootDir.MkdirAll(relPath, fs.FileMode(hdr.Mode)&0o777|0o700); err != nil {
+				if err := st.rootDir.MkdirAll(relPath, fs.FileMode(hdr.Mode)&0o777&^0o022|0o700); err != nil {
 					return report, err
 				}
 			case tar.TypeSymlink:
@@ -11707,6 +11800,34 @@ func createRestoredLinks(links []pendingLink) (made int, skipped []string) {
 		created = kept
 	}
 	return len(created), skipped
+}
+
+// rootPathHasSymlink reports whether any existing component of rel under root
+// is a symlink. A missing component is fine: MkdirAll will create a real directory.
+func rootPathHasSymlink(root *os.Root, rel string) bool {
+	rel = filepath.Clean(rel)
+	if rel == "." || rel == "" {
+		return false
+	}
+	cur := ""
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur += string(os.PathSeparator) + part
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // writeStreamInRoot is writeStreamAtomic confined to an os.Root: the file is
